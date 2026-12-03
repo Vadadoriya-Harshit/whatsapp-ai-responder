@@ -13,10 +13,15 @@ const app = express();
 app.use(express.json({ limit: '16kb' }));
 
 app.use((req, res, next) => {
+  const allowedOrigins = new Set([
+    `http://${req.headers.host}`,
+    `https://${req.headers.host}`
+  ]);
+
   if (
     req.method === 'POST' &&
     req.headers.origin &&
-    req.headers.origin !== `http://${req.headers.host}`
+    !allowedOrigins.has(req.headers.origin)
   ) {
     return res.sendStatus(403);
   }
@@ -264,14 +269,27 @@ function stage(job, status, detail = '') {
 // WHATSAPP CLIENT
 // ==========================================
 
+const isLinux = process.platform === 'linux';
+
 const client = new Client({
-  authStrategy: new LocalAuth(),
+  authStrategy: new LocalAuth({
+    ...(process.env.WHATSAPP_AUTH_PATH
+      ? { dataPath: process.env.WHATSAPP_AUTH_PATH }
+      : {})
+  }),
 
   authTimeoutMs: 120000,
 
   puppeteer: {
     headless:
       process.env.WHATSAPP_HEADLESS !== 'false',
+
+    ...(process.env.PUPPETEER_EXECUTABLE_PATH
+      ? {
+          executablePath:
+            process.env.PUPPETEER_EXECUTABLE_PATH
+        }
+      : {}),
 
     timeout: 120000,
     protocolTimeout: 180000,
@@ -281,7 +299,13 @@ const client = new Client({
       '--disable-gpu',
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
-      '--disable-backgrounding-occluded-windows'
+      '--disable-backgrounding-occluded-windows',
+      ...(isLinux
+        ? [
+            '--no-sandbox',
+            '--disable-setuid-sandbox'
+          ]
+        : [])
     ]
   }
 });
@@ -2567,7 +2591,11 @@ client.on('message', onMessage);
 const PORT =
   Number(process.env.PORT) || 3000;
 
-app.listen(PORT, '127.0.0.1', () => {
+const HOST =
+  process.env.HOST ||
+  (process.env.RENDER ? '0.0.0.0' : '127.0.0.1');
+
+app.listen(PORT, HOST, () => {
   console.log(
     '\n===================================='
   );
@@ -2581,7 +2609,7 @@ app.listen(PORT, '127.0.0.1', () => {
   );
 
   log(
-    `Dashboard: http://localhost:${PORT}`
+    `Dashboard: http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`
   );
 
   log(

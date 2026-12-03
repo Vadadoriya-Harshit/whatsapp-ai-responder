@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: whatsapp-ai-responder
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /api/status
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
