@@ -97,6 +97,8 @@ const DEFAULT_MODEL =
 
 let ready = false;
 let qr = null;
+let pairingCode = null;
+let pairingActive = false;
 let running = false;
 let target = '';
 let mode = 'mcq';
@@ -340,10 +342,20 @@ function stop() {
 // WHATSAPP EVENTS
 // ==========================================
 
+function clearPairingState() {
+  pairingActive = false;
+  pairingCode = null;
+}
+
 client.on('qr', async code => {
   stop();
 
   ready = false;
+
+  if (pairingActive) {
+    return;
+  }
+
   connection = 'Scan QR';
 
   try {
@@ -356,13 +368,25 @@ client.on('qr', async code => {
   }
 });
 
+client.on('code', code => {
+  pairingActive = true;
+  pairingCode = code;
+  qr = null;
+  connection = 'Enter pairing code';
+
+  log('Pairing code generated');
+});
+
 client.on('authenticated', () => {
+  clearPairingState();
+
   connection = 'Authenticated';
 
   log('WhatsApp authenticated');
 });
 
 client.on('ready', () => {
+  clearPairingState();
   ready = true;
   qr = null;
 
@@ -394,6 +418,7 @@ client.on('ready', () => {
 
 client.on('disconnected', reason => {
   stop();
+  clearPairingState();
 
   ready = false;
   connection = 'Disconnected';
@@ -405,6 +430,7 @@ client.on('disconnected', reason => {
 
 client.on('auth_failure', error => {
   stop();
+  clearPairingState();
 
   ready = false;
   connection = 'Authentication failed';
@@ -436,6 +462,8 @@ function getStatus() {
   return {
     ready,
     qr,
+    pairingCode,
+    pairingActive,
     running,
     target,
     mode,
@@ -765,6 +793,86 @@ app.post('/api/stop', (_, res) => {
   res.json({
     ok: true
   });
+});
+
+// ==========================================
+// PHONE NUMBER PAIRING (SAME-DEVICE LINKING)
+// ==========================================
+
+app.post('/api/pair-code', async (req, res) => {
+  try {
+    if (ready) {
+      return res.status(409).json({
+        error: 'WhatsApp is already connected'
+      });
+    }
+
+    if (!client.pupPage || (!qr && !pairingActive && connection !== 'Scan QR')) {
+      return res.status(409).json({
+        error: 'Wait until the QR screen loads first'
+      });
+    }
+
+    const digits = String(
+      req.body?.phoneNumber || ''
+    ).replace(/\D/g, '');
+
+    if (!/^\d{7,15}$/.test(digits)) {
+      return res.status(400).json({
+        error:
+          'Enter phone number with country code (digits only, e.g. 919876543210)'
+      });
+    }
+
+    pairingActive = true;
+    pairingCode = null;
+    qr = null;
+    connection = 'Requesting pairing code';
+
+    const code = await client.requestPairingCode(
+      digits,
+      true
+    );
+
+    pairingCode = code;
+    connection = 'Enter pairing code';
+
+    res.json({
+      ok: true,
+      code
+    });
+  } catch (error) {
+    clearPairingState();
+    connection = 'Scan QR';
+    await client.cancelPairingCode().catch(() => {});
+
+    log('Pairing code error: ' + error.message);
+
+    res.status(500).json({
+      error: error.message
+    });
+  }
+});
+
+app.post('/api/pair-cancel', async (_, res) => {
+  try {
+    clearPairingState();
+
+    if (!ready && client.pupPage) {
+      connection = 'Scan QR';
+      await client.cancelPairingCode();
+    }
+
+    res.json({
+      ok: true
+    });
+  } catch (error) {
+    log('Cancel pairing error: ' + error.message);
+
+    res.status(500).json({
+      error: error.message
+    });
+  }
 });
 
 // ==========================================
