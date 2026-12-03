@@ -1,0 +1,2 @@
+# Relay V3
+Node 20.3+ (22 recommended). Copy .env.example to .env and set GEMINI_API_KEY. Run npm install then npm start. Open http://localhost:3000. Scan QR, refresh contacts, select contact and radio mode, confirm permission, start. Theory and practical accept text as well as media. PDF output is expected, not executed. Local only; unofficial WhatsApp integration can cause restrictions. Quota fallback is bounded and cannot guarantee free usage. Live integration not tested. Preserve your existing .wwebjs_auth folder if migrating. Stop old server first.
