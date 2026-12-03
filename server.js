@@ -1,12 +1,31 @@
 
 import 'dotenv/config';
 import express from 'express';
-import wa from 'whatsapp-web.js';
+import makeWASocket, {
+  areJidsSameUser,
+  Browsers,
+  DisconnectReason,
+  downloadMediaMessage,
+  extractMessageContent,
+  fetchLatestWaWebVersion,
+  isJidBot,
+  isJidBroadcast,
+  isJidGroup,
+  isJidMetaAI,
+  isJidNewsletter,
+  isJidStatusBroadcast,
+  isLidUser,
+  isPnUser,
+  jidNormalizedUser,
+  makeCacheableSignalKeyStore,
+  toNumber,
+  useMultiFileAuthState
+} from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import PDFDocument from 'pdfkit';
 import { createHash } from 'node:crypto';
-
-const { Client, LocalAuth, MessageMedia } = wa;
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 
 const app = express();
 
@@ -268,57 +287,283 @@ function stage(job, status, detail = '') {
 }
 
 // ==========================================
-// WHATSAPP CLIENT
+// WHATSAPP CLIENT (BAILEYS - LOW MEMORY)
 // ==========================================
 
-const isLinux = process.platform === 'linux';
+const AUTH_DIR = resolve(
+  process.env.WHATSAPP_AUTH_PATH || '.baileys_auth'
+);
 
-const client = new Client({
-  authStrategy: new LocalAuth({
-    ...(process.env.WHATSAPP_AUTH_PATH
-      ? { dataPath: process.env.WHATSAPP_AUTH_PATH }
-      : {})
-  }),
+const DIRECTORY_FILE = join(
+  AUTH_DIR,
+  'relay-directory.json'
+);
 
-  authTimeoutMs: 120000,
-
-  puppeteer: {
-    headless:
-      process.env.WHATSAPP_HEADLESS !== 'false',
-
-    ...(process.env.PUPPETEER_EXECUTABLE_PATH
-      ? {
-          executablePath:
-            process.env.PUPPETEER_EXECUTABLE_PATH
-        }
-      : {}),
-
-    timeout: 120000,
-    protocolTimeout: 180000,
-
-    args: [
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--disable-background-timer-throttling',
-      '--disable-renderer-backgrounding',
-      '--disable-backgrounding-occluded-windows',
-      ...(isLinux
-        ? [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-extensions',
-            '--no-first-run',
-            '--mute-audio',
-            '--disable-default-apps',
-            '--disable-sync',
-            '--disable-background-networking',
-            '--disable-software-rasterizer',
-            '--js-flags=--max-old-space-size=256'
-          ]
-        : [])
-    ]
+const baileysLogger = {
+  level: 'silent',
+  trace() {},
+  debug() {},
+  info() {},
+  warn() {},
+  error() {},
+  fatal() {},
+  child() {
+    return this;
   }
-});
+};
+
+let sock = null;
+let authCreds = null;
+let socketGen = 0;
+let directoryTimer = null;
+let directoryLoaded = false;
+
+const knownContacts = new Map();
+const knownChats = new Map();
+const lidToPn = new Map();
+const pnToLid = new Map();
+
+function normalizeJid(jid) {
+  if (!jid || typeof jid !== 'string') {
+    return '';
+  }
+
+  try {
+    return jidNormalizedUser(jid);
+  } catch {
+    return '';
+  }
+}
+
+function rememberAlias(jidA, jidB) {
+  const a = normalizeJid(jidA);
+  const b = normalizeJid(jidB);
+
+  if (!a || !b || a === b) {
+    return;
+  }
+
+  if (isLidUser(a) && isPnUser(b)) {
+    lidToPn.set(a, b);
+    pnToLid.set(b, a);
+  } else if (isPnUser(a) && isLidUser(b)) {
+    lidToPn.set(b, a);
+    pnToLid.set(a, b);
+  }
+}
+
+function recordSelfUser(user) {
+  const pn = normalizeJid(user?.id);
+  const lid = normalizeJid(user?.lid);
+
+  if (pn) {
+    selfIds.add(pn);
+  }
+
+  if (lid) {
+    selfIds.add(lid);
+  }
+
+  rememberAlias(lid, pn);
+}
+
+function getSelfId() {
+  const pn = normalizeJid(sock?.user?.id);
+  if (pn) {
+    return pn;
+  }
+
+  for (const id of selfIds) {
+    if (isPnUser(id)) {
+      return id;
+    }
+  }
+
+  return [...selfIds][0] || '';
+}
+
+function isPersonalJid(jid) {
+  const n = normalizeJid(jid);
+
+  if (!n || n.startsWith('0@')) {
+    return false;
+  }
+
+  if (
+    isJidGroup(n) ||
+    isJidBroadcast(n) ||
+    isJidStatusBroadcast(n) ||
+    isJidNewsletter(n) ||
+    isJidBot(n) ||
+    isJidMetaAI(n)
+  ) {
+    return false;
+  }
+
+  return Boolean(isPnUser(n) || isLidUser(n));
+}
+
+function expandJidAliases(jid) {
+  const n = normalizeJid(jid);
+  if (!n) {
+    return [];
+  }
+
+  const set = new Set([n]);
+  const pn = lidToPn.get(n);
+  const lid = pnToLid.get(n);
+
+  if (pn) {
+    set.add(pn);
+  }
+
+  if (lid) {
+    set.add(lid);
+  }
+
+  return [...set];
+}
+
+function isSelfJid(jid) {
+  for (const candidate of expandJidAliases(jid)) {
+    if (selfIds.has(candidate)) {
+      return true;
+    }
+
+    for (const selfId of selfIds) {
+      if (areJidsSameUser(candidate, selfId)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function matchesTarget(remoteJid, remoteJidAlt, selectedTarget) {
+  const incoming = new Set([
+    ...expandJidAliases(remoteJid),
+    ...expandJidAliases(remoteJidAlt)
+  ]);
+
+  for (const targetAlias of expandJidAliases(selectedTarget)) {
+    if (incoming.has(targetAlias)) {
+      return true;
+    }
+
+    for (const item of incoming) {
+      if (areJidsSameUser(item, targetAlias)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function upsertContactRecord(record) {
+  const id = normalizeJid(record?.id);
+  if (!isPersonalJid(id)) {
+    return;
+  }
+
+  rememberAlias(record?.lid || id, record?.phoneNumber || id);
+
+  const prev = knownContacts.get(id) || {};
+  knownContacts.set(id, {
+    id,
+    name: record?.name || prev.name || '',
+    notify: record?.notify || prev.notify || '',
+    verifiedName: record?.verifiedName || prev.verifiedName || ''
+  });
+
+  if (knownContacts.size > 2000) {
+    knownContacts.delete(knownContacts.keys().next().value);
+  }
+}
+
+function upsertChatRecord(record) {
+  const id = normalizeJid(record?.id);
+  if (!isPersonalJid(id)) {
+    return;
+  }
+
+  const prev = knownChats.get(id) || {};
+  knownChats.set(id, {
+    id,
+    name: record?.name || prev.name || ''
+  });
+
+  if (knownChats.size > 2000) {
+    knownChats.delete(knownChats.keys().next().value);
+  }
+}
+
+function scheduleDirectorySave() {
+  if (directoryTimer) {
+    return;
+  }
+
+  directoryTimer = setTimeout(async () => {
+    directoryTimer = null;
+
+    try {
+      await mkdir(AUTH_DIR, { recursive: true });
+      await writeFile(
+        DIRECTORY_FILE,
+        JSON.stringify({
+          contacts: [...knownContacts.values()],
+          chats: [...knownChats.values()],
+          lidToPn: [...lidToPn.entries()]
+        })
+      );
+    } catch {}
+  }, 1500);
+}
+
+async function loadDirectory() {
+  if (directoryLoaded) {
+    return;
+  }
+
+  directoryLoaded = true;
+
+  try {
+    const raw = await readFile(DIRECTORY_FILE, 'utf-8');
+    const data = JSON.parse(raw);
+
+    for (const [lid, pn] of data.lidToPn || []) {
+      rememberAlias(lid, pn);
+    }
+
+    for (const contact of data.contacts || []) {
+      upsertContactRecord(contact);
+    }
+
+    for (const chat of data.chats || []) {
+      upsertChatRecord(chat);
+    }
+  } catch {}
+}
+
+async function resetAuthDir() {
+  if (directoryTimer) {
+    clearTimeout(directoryTimer);
+    directoryTimer = null;
+  }
+
+  directoryLoaded = false;
+  knownContacts.clear();
+  knownChats.clear();
+  lidToPn.clear();
+  pnToLid.clear();
+  selfIds.clear();
+
+  await rm(AUTH_DIR, {
+    recursive: true,
+    force: true
+  }).catch(() => {});
+}
 
 // ==========================================
 // STOP PROCESSING
@@ -347,147 +592,13 @@ function stop() {
 }
 
 // ==========================================
-// WHATSAPP EVENTS
+// PAIRING STATE
 // ==========================================
 
 function clearPairingState() {
   pairingActive = false;
   pairingCode = null;
 }
-
-client.on('loading_screen', (percent, message) => {
-  if (!ready && !qr && !pairingActive) {
-    connection = `Syncing (${percent}%)`;
-  }
-
-  log(
-    `WhatsApp loading: ${percent}%` +
-    (message ? ` (${message})` : '')
-  );
-});
-
-client.on('change_state', state => {
-  log('WhatsApp state: ' + state);
-});
-
-client.on('qr', async code => {
-  attachBrowserCrashGuard();
-  stop();
-
-  ready = false;
-
-  if (pairingActive) {
-    return;
-  }
-
-  connection = 'Scan QR';
-
-  try {
-    qr = await QRCode.toDataURL(code);
-
-    log('QR code generated');
-
-  } catch (error) {
-    log('QR error: ' + error.message);
-  }
-});
-
-client.on('code', code => {
-  pairingActive = true;
-  pairingCode = code;
-  qr = null;
-  connection = 'Enter pairing code';
-
-  log('Pairing code generated');
-});
-
-client.on('authenticated', () => {
-  attachBrowserCrashGuard();
-  clearPairingState();
-
-  connection = 'Authenticated';
-
-  log('WhatsApp authenticated');
-});
-
-client.on('ready', () => {
-  attachBrowserCrashGuard();
-  clearPairingState();
-  ready = true;
-  qr = null;
-
-  connection = 'Connected';
-
-  selfIds.clear();
-
-  const selfId =
-    client.info?.wid?._serialized;
-
-  if (selfId) {
-    selfIds.add(selfId);
-  }
-
-  log('WhatsApp connected');
-
-  log(`Primary model: ${preferredModel}`);
-
-  log('Ultra Fast AI Engine enabled');
-
-  log('Parallel model racing enabled');
-
-  log('Answer cache enabled');
-
-  log('Live timer enabled');
-
-  preloadModels();
-});
-
-client.on('disconnected', reason => {
-  stop();
-  clearPairingState();
-
-  ready = false;
-  qr = null;
-  connection = 'Disconnected';
-
-  selfIds.clear();
-
-  log('Disconnected: ' + reason);
-
-  // Give whatsapp-web.js a few seconds to self-recover after LOGOUT;
-  // if it stays stuck Disconnected (e.g. EBUSY lock on session cleanup), tear down and re-initialize.
-  setTimeout(async () => {
-    if (
-      !ready &&
-      !qr &&
-      !pairingActive &&
-      connection === 'Disconnected' &&
-      !initPromise
-    ) {
-      await destroyClientSafely();
-      startWhatsAppInit(1500);
-    }
-  }, 4000);
-});
-
-client.on('auth_failure', error => {
-  stop();
-  clearPairingState();
-
-  ready = false;
-  connection = 'Authentication failed';
-
-  log('Authentication failed: ' + error);
-});
-
-// ==========================================
-// PERSONAL CHAT VALIDATION
-// ==========================================
-
-const personal = chat =>
-  !chat.isGroup &&
-  ['c.us', 'lid'].includes(chat.id?.server) &&
-  String(chat.id?.user) !== '0';
 
 // ==========================================
 // DASHBOARD STATUS
@@ -539,8 +650,7 @@ function getStatus() {
 
     cacheSize: answerCache.size,
 
-    selfId:
-      client.info?.wid?._serialized || '',
+    selfId: getSelfId(),
 
     availableModels: cachedModels,
 
@@ -646,75 +756,73 @@ app.get('/api/chats', async (_, res) => {
       });
     }
 
-    const chats = (
-      await client.getChats()
-    ).filter(personal);
+    const byKey = new Map();
+    const allIds = new Set([
+      ...knownChats.keys(),
+      ...knownContacts.keys()
+    ]);
 
-    const contacts = await Promise.all(
-      chats.map(async chat => {
-        const id = chat.id._serialized;
+    for (const rawId of allIds) {
+      const id = normalizeJid(rawId);
 
-        const contact = await chat
-          .getContact()
-          .catch(() => null);
+      if (!isPersonalJid(id) || isSelfJid(id)) {
+        continue;
+      }
 
-        const isMe = Boolean(
-          contact?.isMe ||
-          selfIds.has(id)
-        );
+      // Collapse @lid and @s.whatsapp.net aliases for the same user into one entry, preferring PN.
+      const pnAlias = lidToPn.get(id);
+      const preferredId =
+        pnAlias && isPnUser(pnAlias) ? pnAlias : id;
 
-        if (isMe) {
-          selfIds.add(id);
-        }
+      if (byKey.has(preferredId)) {
+        continue;
+      }
 
-        return {
-          id,
+      const contact =
+        knownContacts.get(preferredId) ||
+        knownContacts.get(id) ||
+        {};
+      const chat =
+        knownChats.get(preferredId) ||
+        knownChats.get(id) ||
+        {};
 
-          name: isMe
-            ? 'My Self Chat'
-            : contact?.name ||
-              contact?.pushname ||
-              chat.name ||
-              chat.id.user,
+      const userPart = preferredId.split('@')[0];
 
-          number:
-            chat.id.server === 'c.us'
-              ? chat.id.user
-              : '',
+      byKey.set(preferredId, {
+        id: preferredId,
+        name:
+          contact.name ||
+          contact.notify ||
+          contact.verifiedName ||
+          chat.name ||
+          userPart,
+        number: isPnUser(preferredId) ? userPart : '',
+        isMe: false
+      });
+    }
 
-          isMe
-        };
-      })
-    );
+    const contacts = [...byKey.values()];
+    const selfId = getSelfId();
 
-    const selfId =
-      client.info?.wid?._serialized;
-
-    if (
-      selfId &&
-      !contacts.some(
-        contact =>
-          contact.isMe ||
-          contact.id === selfId
-      )
-    ) {
+    if (selfId) {
       contacts.unshift({
         id: selfId,
         name: 'My Self Chat',
-        number: selfId.split('@')[0],
+        number: isPnUser(selfId)
+          ? selfId.split('@')[0]
+          : '',
         isMe: true
       });
     }
 
     contacts.sort(
       (a, b) =>
-        Number(b.isMe) -
-        Number(a.isMe) ||
+        Number(b.isMe) - Number(a.isMe) ||
         a.name.localeCompare(b.name)
     );
 
     res.json(contacts);
-
   } catch (error) {
     log('Contact error: ' + error.message);
 
@@ -760,9 +868,9 @@ app.post('/api/start', async (req, res) => {
       });
     }
 
-    const selectedTarget =
-      req.body.target ||
-      client.info?.wid?._serialized;
+    const selectedTarget = normalizeJid(
+      req.body.target || getSelfId()
+    );
 
     if (!selectedTarget) {
       return res.status(400).json({
@@ -770,16 +878,13 @@ app.post('/api/start', async (req, res) => {
       });
     }
 
-    if (!selfIds.has(selectedTarget)) {
-      const chat = await client
-        .getChatById(selectedTarget)
-        .catch(() => null);
-
-      if (!chat || !personal(chat)) {
-        return res.status(400).json({
-          error: 'Invalid contact'
-        });
-      }
+    if (
+      !isSelfJid(selectedTarget) &&
+      !isPersonalJid(selectedTarget)
+    ) {
+      return res.status(400).json({
+        error: 'Invalid contact'
+      });
     }
 
     if (!ready) {
@@ -813,7 +918,6 @@ app.post('/api/start', async (req, res) => {
       mode,
       monitoringStartedAt
     });
-
   } catch (error) {
     log('Start error: ' + error.message);
 
@@ -841,17 +945,25 @@ app.post('/api/stop', (_, res) => {
 // PHONE NUMBER PAIRING (SAME-DEVICE LINKING)
 // ==========================================
 
+async function waitForPairingSocket(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (sock && qr && !authCreds?.registered) {
+      return sock;
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+
+  throw new Error('Timed out preparing pairing socket');
+}
+
 app.post('/api/pair-code', async (req, res) => {
   try {
     if (ready) {
       return res.status(409).json({
         error: 'WhatsApp is already connected'
-      });
-    }
-
-    if (!client.pupPage || (!qr && !pairingActive && connection !== 'Scan QR')) {
-      return res.status(409).json({
-        error: 'Wait until the QR screen loads first'
       });
     }
 
@@ -866,18 +978,31 @@ app.post('/api/pair-code', async (req, res) => {
       });
     }
 
+    // Baileys stores pairing state in creds.json; reset only if re-requesting a new code.
+    if (pairingActive || authCreds?.pairingCode) {
+      qr = null;
+      clearPairingState();
+      connection = 'Preparing pairing code';
+      await closeCurrentSocket();
+      await resetAuthDir();
+      await startWhatsAppInit(50);
+    } else if (!sock && !initPromise) {
+      startWhatsAppInit(0);
+    }
+
+    await waitForPairingSocket();
+
     pairingActive = true;
     pairingCode = null;
     qr = null;
     connection = 'Requesting pairing code';
 
-    const code = await client.requestPairingCode(
-      digits,
-      true
-    );
+    const code = await sock.requestPairingCode(digits);
 
     pairingCode = code;
     connection = 'Enter pairing code';
+
+    log('Pairing code generated');
 
     res.json({
       ok: true,
@@ -885,10 +1010,12 @@ app.post('/api/pair-code', async (req, res) => {
     });
   } catch (error) {
     clearPairingState();
-    connection = 'Scan QR';
-    await client.cancelPairingCode().catch(() => {});
-
     log('Pairing code error: ' + error.message);
+
+    await closeCurrentSocket();
+    await resetAuthDir();
+    connection = 'Initializing';
+    startWhatsAppInit(200);
 
     res.status(500).json({
       error: error.message
@@ -900,9 +1027,12 @@ app.post('/api/pair-cancel', async (_, res) => {
   try {
     clearPairingState();
 
-    if (!ready && client.pupPage) {
-      connection = 'Scan QR';
-      await client.cancelPairingCode();
+    if (!ready) {
+      qr = null;
+      connection = 'Initializing';
+      await closeCurrentSocket();
+      await resetAuthDir();
+      startWhatsAppInit(150);
     }
 
     res.json({
@@ -2083,65 +2213,87 @@ function createPDF(code, output) {
 }
 
 // ==========================================
-// SELF-CHAT DETECTION
+// SELF-CHAT DETECTION & MESSAGE EXTRACTION
 // ==========================================
 
-async function detectSelfChat(msg) {
-  if (!msg.fromMe) {
+function detectSelfChat(msg) {
+  if (!msg?.key?.fromMe) {
     return null;
   }
 
-  // Fast cached self-chat check.
+  const remoteJid = normalizeJid(msg.key.remoteJid);
+  const remoteJidAlt = normalizeJid(msg.key.remoteJidAlt);
 
-  if (selfIds.has(msg.to)) {
-    return msg.to;
+  if (isSelfJid(remoteJid)) {
+    return remoteJid;
   }
 
-  const selfId =
-    client.info?.wid?._serialized;
-
-  if (selfId && msg.to === selfId) {
-    selfIds.add(msg.to);
-
-    return msg.to;
-  }
-
-  // Resolve WhatsApp @lid aliases.
-
-  const chat = await msg
-    .getChat()
-    .catch(() => null);
-
-  if (!chat || chat.isGroup) {
-    return null;
-  }
-
-  const chatId =
-    chat.id?._serialized;
-
-  if (selfIds.has(chatId)) {
-    return chatId;
-  }
-
-  const contact = await chat
-    .getContact()
-    .catch(() => null);
-
-  if (contact?.isMe) {
-    if (chatId) {
-      selfIds.add(chatId);
-    }
-
-    if (msg.to) {
-      selfIds.add(msg.to);
-    }
-
-    log('Self-chat alias cached');
-
-    return chatId || msg.to;
+  if (isSelfJid(remoteJidAlt)) {
+    return remoteJidAlt;
   }
 
   return null;
+}
+
+function extractMessagePayload(msg) {
+  const content = extractMessageContent(msg?.message);
+
+  if (!content) {
+    return {
+      kind: 'unknown',
+      text: '',
+      mimetype: '',
+      isForwarded: false
+    };
+  }
+
+  if (content.imageMessage) {
+    const ctx = content.imageMessage.contextInfo;
+    return {
+      kind: 'image',
+      text: content.imageMessage.caption || '',
+      mimetype: content.imageMessage.mimetype || 'image/jpeg',
+      isForwarded: Boolean(
+        ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
+      )
+    };
+  }
+
+  if (content.videoMessage) {
+    const ctx = content.videoMessage.contextInfo;
+    return {
+      kind: 'video',
+      text: content.videoMessage.caption || '',
+      mimetype: content.videoMessage.mimetype || 'video/mp4',
+      isForwarded: Boolean(
+        ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
+      )
+    };
+  }
+
+  const text =
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    '';
+
+  if (text) {
+    const ctx = content.extendedTextMessage?.contextInfo;
+    return {
+      kind: 'text',
+      text,
+      mimetype: '',
+      isForwarded: Boolean(
+        ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
+      )
+    };
+  }
+
+  return {
+    kind: 'unknown',
+    text: '',
+    mimetype: '',
+    isForwarded: false
+  };
 }
 
 // ==========================================
@@ -2149,7 +2301,7 @@ async function detectSelfChat(msg) {
 // ==========================================
 
 function trackBotMessage(message) {
-  const id = message?.id?._serialized;
+  const id = message?.key?.id;
 
   if (id) {
     botMessageIds.add(id);
@@ -2220,6 +2372,7 @@ function recordResponseTime(duration) {
 async function processTask(task) {
   const {
     msg,
+    payload,
     job,
     selected,
     destination,
@@ -2232,6 +2385,7 @@ async function processTask(task) {
   const active = () =>
     running &&
     ready &&
+    sock &&
     generation === token &&
     !signal.aborted;
 
@@ -2265,14 +2419,31 @@ async function processTask(task) {
         : 'Reading text'
     );
 
-    const media = isMedia
-      ? await msg.downloadMedia()
-      : {
-          text: msg.body
-            .trim()
-            .replace(/^\/ask\s+/i, '')
-            .trim()
-        };
+    let media;
+
+    if (isMedia) {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        {
+          logger: baileysLogger,
+          reuploadRequest: sock.updateMediaMessage
+        }
+      );
+
+      media = {
+        data: buffer.toString('base64'),
+        mimetype: payload.mimetype
+      };
+    } else {
+      media = {
+        text: payload.text
+          .trim()
+          .replace(/^\/ask\s+/i, '')
+          .trim()
+      };
+    }
 
     ensureActive();
 
@@ -2379,13 +2550,10 @@ async function processTask(task) {
               .slice(0, 40) ||
             `Q${index + 1}`;
 
-          return new MessageMedia(
-            'application/pdf',
-
-            buffer.toString('base64'),
-
-            `${filename}.pdf`
-          );
+          return {
+            buffer,
+            fileName: `${filename}.pdf`
+          };
         })
       );
 
@@ -2407,13 +2575,12 @@ async function processTask(task) {
         ensureActive();
 
         const sent =
-          await client.sendMessage(
+          await sock.sendMessage(
             destination,
-
-            document,
-
             {
-              sendMediaAsDocument: true
+              document: document.buffer,
+              mimetype: 'application/pdf',
+              fileName: document.fileName
             }
           );
 
@@ -2445,13 +2612,17 @@ async function processTask(task) {
             ? 'Answer:\n' + result
             : result;
 
-        sent = await client.sendMessage(
+        sent = await sock.sendMessage(
           destination,
-          safeResult
+          { text: safeResult }
         );
 
       } else {
-        sent = await msg.reply(result);
+        sent = await sock.sendMessage(
+          destination,
+          { text: result },
+          { quoted: msg }
+        );
       }
 
       trackBotMessage(sent);
@@ -2517,7 +2688,7 @@ async function processTask(task) {
 async function handleMessage(msg) {
   const receivedAt = Date.now();
 
-  const id = msg.id?._serialized;
+  const id = msg?.key?.id;
 
   if (
     !running ||
@@ -2529,22 +2700,43 @@ async function handleMessage(msg) {
     return;
   }
 
+  const remoteJid = normalizeJid(msg.key.remoteJid);
+  const remoteJidAlt = normalizeJid(msg.key.remoteJidAlt);
+
+  if (remoteJid && remoteJidAlt) {
+    rememberAlias(remoteJid, remoteJidAlt);
+  }
+
+  if (isPersonalJid(remoteJid) && msg.pushName && !msg.key.fromMe) {
+    upsertContactRecord({
+      id: remoteJid,
+      notify: msg.pushName,
+      phoneNumber: isPnUser(remoteJidAlt)
+        ? remoteJidAlt
+        : undefined
+    });
+    scheduleDirectorySave();
+  }
+
   const eventGeneration = generation;
+  const timestamp = toNumber(msg.messageTimestamp);
 
   if (
-    msg.timestamp <
+    timestamp <
     Math.floor(started)
   ) {
     return;
   }
+
+  const payload = extractMessagePayload(msg);
 
   // ========================================
   // IMAGE AND VIDEO SUPPORT
   // ========================================
 
   const isMedia =
-    ['image', 'video'].includes(msg.type) &&
-    msg.hasMedia;
+    payload.kind === 'image' ||
+    payload.kind === 'video';
 
   // ========================================
   // THEORY AND PRACTICAL TEXT SUPPORT
@@ -2552,8 +2744,8 @@ async function handleMessage(msg) {
 
   const isText =
     ['theory', 'practical'].includes(mode) &&
-    msg.type === 'chat' &&
-    Boolean(msg.body?.trim());
+    payload.kind === 'text' &&
+    Boolean(payload.text.trim());
 
   if (!isMedia && !isText) {
     return;
@@ -2562,10 +2754,12 @@ async function handleMessage(msg) {
   // Self-chat text uses /ask prefix
   // to prevent infinite reply loops.
 
+  const fromMe = Boolean(msg.key.fromMe);
+
   if (
     isText &&
-    msg.fromMe &&
-    !/^\/ask\s+\S/i.test(msg.body.trim())
+    fromMe &&
+    !/^\/ask\s+\S/i.test(payload.text.trim())
   ) {
     return;
   }
@@ -2573,20 +2767,18 @@ async function handleMessage(msg) {
   let isOwnChat = false;
   let destination = target;
 
-  if (msg.fromMe) {
-    const selfChatId =
-      await detectSelfChat(msg);
+  if (fromMe) {
+    const selfChatId = detectSelfChat(msg);
 
     if (!selfChatId) {
       return;
     }
 
     isOwnChat = true;
-
     destination = selfChatId;
 
   } else {
-    if (msg.from !== target) {
+    if (!matchesTarget(remoteJid, remoteJidAlt, target)) {
       return;
     }
   }
@@ -2634,7 +2826,7 @@ async function handleMessage(msg) {
 
     type: isText
       ? 'text'
-      : msg.type,
+      : payload.kind,
 
     status: 'Queued',
 
@@ -2642,8 +2834,7 @@ async function handleMessage(msg) {
 
     source,
 
-    forwarded:
-      Boolean(msg.isForwarded),
+    forwarded: payload.isForwarded,
 
     model: preferredModel,
 
@@ -2694,13 +2885,14 @@ async function handleMessage(msg) {
   log(
     `${source}: ` +
 
-    `${msg.isForwarded ? 'Forwarded ' : ''}` +
+    `${payload.isForwarded ? 'Forwarded ' : ''}` +
 
     `${job.type} received`
   );
 
   queue.push({
     msg,
+    payload,
     job,
     selected,
     destination,
@@ -2729,10 +2921,6 @@ function onMessage(msg) {
     console.error(error);
   });
 }
-
-client.on('message_create', onMessage);
-
-client.on('message', onMessage);
 
 // ==========================================
 // SERVER START
@@ -2806,98 +2994,298 @@ app.listen(PORT, HOST, () => {
 });
 
 // ==========================================
-// INITIALIZE WHATSAPP
+// INITIALIZE WHATSAPP (BAILEYS SOCKET)
 // ==========================================
 
 let initPromise = null;
-let destroyingClient = false;
+let pendingReconnectTimer = null;
+let cachedWaVersion = null;
 
-async function destroyClientSafely() {
-  destroyingClient = true;
-  try {
-    await client.destroy().catch(() => {});
-  } finally {
-    destroyingClient = false;
-  }
-}
-
-function attachBrowserCrashGuard() {
-  const browser = client.pupBrowser;
-  if (!browser || browser._relayCrashGuard) {
+function scheduleReconnect(delayMs = 1500) {
+  if (pendingReconnectTimer) {
     return;
   }
 
-  browser._relayCrashGuard = true;
-
-  browser.once('disconnected', () => {
-    if (destroyingClient || initPromise) {
-      return;
-    }
-
-    stop();
-    clearPairingState();
-    ready = false;
-    qr = null;
-    selfIds.clear();
-    connection = 'Browser closed — restarting';
-
-    log('Browser disconnected unexpectedly; restarting WhatsApp...');
-    startWhatsAppInit(2000);
-  });
+  pendingReconnectTimer = setTimeout(() => {
+    pendingReconnectTimer = null;
+    startWhatsAppInit(0);
+  }, delayMs);
 }
 
-/**
- * Initializes the WhatsApp client, retrying transient browser startup aborts.
- * @param {number} maxAttempts
- */
-async function initializeWhatsApp(maxAttempts = 5) {
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+async function closeCurrentSocket() {
+  const current = sock;
+  sock = null;
+  if (current) {
     try {
-      connection =
-        attempt === 1
-          ? 'Initializing'
-          : `Retrying (${attempt}/${maxAttempts})`;
-
-      log(
-        attempt === 1
-          ? 'Initializing WhatsApp...'
-          : `Retrying WhatsApp initialization (${attempt}/${maxAttempts})...`
-      );
-
-      await client.initialize();
-      attachBrowserCrashGuard();
-      return;
-    } catch (error) {
-      log(
-        `Initialization failed (attempt ${attempt}/${maxAttempts}): ` +
-        error.message
-      );
-
-      console.error(error);
-
-      if (attempt === maxAttempts) {
-        connection = 'Initialization failed';
-        return;
-      }
-
-      // Close any partially launched browser so the LocalAuth profile lock is released before retrying.
-      await destroyClientSafely();
-      await new Promise(resolve => setTimeout(resolve, 1500));
-    }
+      current.end(undefined);
+    } catch {}
   }
 }
 
+async function resolveWaVersion() {
+  if (cachedWaVersion) {
+    return cachedWaVersion;
+  }
+
+  try {
+    const res = await Promise.race([
+      fetchLatestWaWebVersion(),
+      new Promise(resolve => setTimeout(() => resolve(null), 6000))
+    ]);
+
+    if (res?.version?.length) {
+      cachedWaVersion = res.version;
+    }
+  } catch {}
+
+  return cachedWaVersion;
+}
+
+/**
+ * Creates a fresh Baileys WebSocket session and wires WhatsApp lifecycle events.
+ */
+async function connectWhatsApp() {
+  await closeCurrentSocket();
+  const myGen = ++socketGen;
+
+  connection = 'Initializing';
+  log('Initializing WhatsApp (Baileys)...');
+
+  await mkdir(AUTH_DIR, { recursive: true });
+  await loadDirectory();
+
+  const { state, saveCreds } =
+    await useMultiFileAuthState(AUTH_DIR);
+
+  authCreds = state.creds;
+
+  const version = await resolveWaVersion();
+
+  const nextSock = makeWASocket({
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(
+        state.keys,
+        baileysLogger
+      )
+    },
+    ...(version ? { version } : {}),
+    logger: baileysLogger,
+    browser: Browsers.ubuntu('Chrome'),
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    connectTimeoutMs: 30000,
+    defaultQueryTimeoutMs: 60000
+  });
+
+  sock = nextSock;
+
+  nextSock.ev.on('creds.update', async () => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    await saveCreds().catch(() => {});
+  });
+
+  nextSock.ev.on('connection.update', async update => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    if (update.qr && !pairingActive) {
+      stop();
+      ready = false;
+      connection = 'Scan QR';
+
+      try {
+        qr = await QRCode.toDataURL(update.qr);
+        log('QR code generated');
+      } catch (error) {
+        log('QR error: ' + error.message);
+      }
+    }
+
+    if (
+      update.connection === 'connecting' &&
+      !ready &&
+      !qr &&
+      !pairingActive
+    ) {
+      connection = 'Connecting';
+    }
+
+    if (update.connection === 'open') {
+      clearPairingState();
+      ready = true;
+      qr = null;
+      connection = 'Connected';
+
+      selfIds.clear();
+      recordSelfUser(nextSock.user);
+
+      log('WhatsApp connected');
+      log(`Primary model: ${preferredModel}`);
+      log('Ultra Fast AI Engine enabled');
+      log('Parallel model racing enabled');
+      log('Answer cache enabled');
+      log('Live timer enabled');
+
+      preloadModels();
+      return;
+    }
+
+    if (update.connection === 'close') {
+      const statusCode =
+        update.lastDisconnect?.error?.output?.statusCode;
+      const errMsg =
+        update.lastDisconnect?.error?.message ||
+        'Connection closed';
+
+      const isLoggedOut =
+        statusCode === DisconnectReason.loggedOut;
+      const isRestartRequired =
+        statusCode === DisconnectReason.restartRequired;
+
+      stop();
+      clearPairingState();
+      ready = false;
+      qr = null;
+      selfIds.clear();
+
+      if (isLoggedOut) {
+        connection = 'Logged out — restarting';
+        log('WhatsApp logged out; resetting session...');
+        await closeCurrentSocket();
+        await resetAuthDir();
+        scheduleReconnect(1000);
+      } else {
+        connection = isRestartRequired
+          ? 'Authenticated — connecting'
+          : 'Reconnecting';
+
+        log(
+          isRestartRequired
+            ? 'WhatsApp authenticated; finishing connection...'
+            : `Connection closed (${statusCode || errMsg}); reconnecting...`
+        );
+
+        scheduleReconnect(isRestartRequired ? 300 : 2500);
+      }
+    }
+  });
+
+  nextSock.ev.on('lid-mapping.update', mapping => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    rememberAlias(mapping?.lid, mapping?.pn);
+    scheduleDirectorySave();
+  });
+
+  nextSock.ev.on('messaging-history.set', data => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    for (const m of data.lidPnMappings || []) {
+      rememberAlias(m?.lid, m?.pn);
+    }
+
+    for (const c of data.contacts || []) {
+      upsertContactRecord(c);
+    }
+
+    for (const ch of data.chats || []) {
+      upsertChatRecord(ch);
+    }
+
+    scheduleDirectorySave();
+  });
+
+  nextSock.ev.on('contacts.upsert', contacts => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    for (const c of contacts || []) {
+      upsertContactRecord(c);
+    }
+
+    scheduleDirectorySave();
+  });
+
+  nextSock.ev.on('contacts.update', updates => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    for (const c of updates || []) {
+      upsertContactRecord(c);
+    }
+
+    scheduleDirectorySave();
+  });
+
+  nextSock.ev.on('chats.upsert', chats => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    for (const ch of chats || []) {
+      upsertChatRecord(ch);
+    }
+
+    scheduleDirectorySave();
+  });
+
+  nextSock.ev.on('chats.update', updates => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    for (const ch of updates || []) {
+      upsertChatRecord(ch);
+    }
+
+    scheduleDirectorySave();
+  });
+
+  nextSock.ev.on('messages.upsert', upsert => {
+    if (myGen !== socketGen || sock !== nextSock) {
+      return;
+    }
+
+    for (const msg of upsert.messages || []) {
+      onMessage(msg);
+    }
+  });
+}
+
 function startWhatsAppInit(delayMs = 0) {
+  if (pendingReconnectTimer) {
+    clearTimeout(pendingReconnectTimer);
+    pendingReconnectTimer = null;
+  }
+
   if (initPromise) {
     return initPromise;
   }
 
   initPromise = (async () => {
-    if (delayMs > 0) {
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-    }
+    try {
+      if (delayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
 
-    await initializeWhatsApp();
+      await connectWhatsApp();
+    } catch (error) {
+      connection = 'Initialization failed';
+      log('Initialization failed: ' + error.message);
+      console.error(error);
+      scheduleReconnect(3000);
+    }
   })().finally(() => {
     initPromise = null;
   });
@@ -2905,8 +3293,6 @@ function startWhatsAppInit(delayMs = 0) {
   return initPromise;
 }
 
-// Guard against unawaited async errors inside whatsapp-web.js page event listeners
-// (e.g. Execution context destroyed during a mid-evaluation WhatsApp Web reload).
 process.on('unhandledRejection', error => {
   const message =
     error instanceof Error
