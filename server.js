@@ -305,7 +305,15 @@ const client = new Client({
       ...(isLinux
         ? [
             '--no-sandbox',
-            '--disable-setuid-sandbox'
+            '--disable-setuid-sandbox',
+            '--disable-extensions',
+            '--no-first-run',
+            '--mute-audio',
+            '--disable-default-apps',
+            '--disable-sync',
+            '--disable-background-networking',
+            '--disable-software-rasterizer',
+            '--js-flags=--max-old-space-size=256'
           ]
         : [])
     ]
@@ -347,7 +355,23 @@ function clearPairingState() {
   pairingCode = null;
 }
 
+client.on('loading_screen', (percent, message) => {
+  if (!ready && !qr && !pairingActive) {
+    connection = `Syncing (${percent}%)`;
+  }
+
+  log(
+    `WhatsApp loading: ${percent}%` +
+    (message ? ` (${message})` : '')
+  );
+});
+
+client.on('change_state', state => {
+  log('WhatsApp state: ' + state);
+});
+
 client.on('qr', async code => {
+  attachBrowserCrashGuard();
   stop();
 
   ready = false;
@@ -378,6 +402,7 @@ client.on('code', code => {
 });
 
 client.on('authenticated', () => {
+  attachBrowserCrashGuard();
   clearPairingState();
 
   connection = 'Authenticated';
@@ -386,6 +411,7 @@ client.on('authenticated', () => {
 });
 
 client.on('ready', () => {
+  attachBrowserCrashGuard();
   clearPairingState();
   ready = true;
   qr = null;
@@ -421,11 +447,27 @@ client.on('disconnected', reason => {
   clearPairingState();
 
   ready = false;
+  qr = null;
   connection = 'Disconnected';
 
   selfIds.clear();
 
   log('Disconnected: ' + reason);
+
+  // Give whatsapp-web.js a few seconds to self-recover after LOGOUT;
+  // if it stays stuck Disconnected (e.g. EBUSY lock on session cleanup), tear down and re-initialize.
+  setTimeout(async () => {
+    if (
+      !ready &&
+      !qr &&
+      !pairingActive &&
+      connection === 'Disconnected' &&
+      !initPromise
+    ) {
+      await destroyClientSafely();
+      startWhatsAppInit(1500);
+    }
+  }, 4000);
 });
 
 client.on('auth_failure', error => {
@@ -2767,6 +2809,43 @@ app.listen(PORT, HOST, () => {
 // INITIALIZE WHATSAPP
 // ==========================================
 
+let initPromise = null;
+let destroyingClient = false;
+
+async function destroyClientSafely() {
+  destroyingClient = true;
+  try {
+    await client.destroy().catch(() => {});
+  } finally {
+    destroyingClient = false;
+  }
+}
+
+function attachBrowserCrashGuard() {
+  const browser = client.pupBrowser;
+  if (!browser || browser._relayCrashGuard) {
+    return;
+  }
+
+  browser._relayCrashGuard = true;
+
+  browser.once('disconnected', () => {
+    if (destroyingClient || initPromise) {
+      return;
+    }
+
+    stop();
+    clearPairingState();
+    ready = false;
+    qr = null;
+    selfIds.clear();
+    connection = 'Browser closed — restarting';
+
+    log('Browser disconnected unexpectedly; restarting WhatsApp...');
+    startWhatsAppInit(2000);
+  });
+}
+
 /**
  * Initializes the WhatsApp client, retrying transient browser startup aborts.
  * @param {number} maxAttempts
@@ -2786,6 +2865,7 @@ async function initializeWhatsApp(maxAttempts = 5) {
       );
 
       await client.initialize();
+      attachBrowserCrashGuard();
       return;
     } catch (error) {
       log(
@@ -2801,10 +2881,28 @@ async function initializeWhatsApp(maxAttempts = 5) {
       }
 
       // Close any partially launched browser so the LocalAuth profile lock is released before retrying.
-      await client.destroy().catch(() => {});
+      await destroyClientSafely();
       await new Promise(resolve => setTimeout(resolve, 1500));
     }
   }
+}
+
+function startWhatsAppInit(delayMs = 0) {
+  if (initPromise) {
+    return initPromise;
+  }
+
+  initPromise = (async () => {
+    if (delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+
+    await initializeWhatsApp();
+  })().finally(() => {
+    initPromise = null;
+  });
+
+  return initPromise;
 }
 
 // Guard against unawaited async errors inside whatsapp-web.js page event listeners
@@ -2820,4 +2918,4 @@ process.on('unhandledRejection', error => {
   console.error(error);
 });
 
-initializeWhatsApp();
+startWhatsAppInit();
