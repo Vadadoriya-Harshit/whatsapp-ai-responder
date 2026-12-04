@@ -58,28 +58,29 @@ app.use(express.static('public'));
 const CONFIG = {
   MAX_CONCURRENT: 3,
   MAX_QUEUE: 20,
-  MAX_ATTEMPTS: 3,
+  MAX_ATTEMPTS: 5,
   MAX_PARALLEL_MODELS: 2,
 
   HEDGE_DELAY: 1000,
 
   CACHE_LIMIT: 300,
   CACHE_TTL: 30 * 60 * 1000,
+  DEDUPE_TTL: 30000,
 
   MODEL_CACHE_MS: 600000,
 
   MEDIA_LIMIT: 18000000,
 
   TIMEOUT: {
-    mcq: 10000,
-    theory: 12000,
-    practical: 25000,
-    video: 60000
+    mcq: 18000,
+    theory: 22000,
+    practical: 35000,
+    video: 75000
   },
 
   TOKENS: {
-    mcq: 512,
-    theory: 1024,
+    mcq: 1536,
+    theory: 1536,
     practical: 4096
   },
 
@@ -154,6 +155,7 @@ const queue = [];
 const seen = new Set();
 const selfIds = new Set();
 const botMessageIds = new Set();
+const recentRequestKeys = new Map();
 
 const cooldown = new Map();
 const modelPerformance = new Map();
@@ -1442,14 +1444,17 @@ setInterval(() => {
 
 const PROMPTS = {
   mcq: `
-Answer all MCQs.
-Return question number, option and answer only.
-No explanation. Remove duplicates.
-Mark unreadable questions UNCERTAIN.
+Carefully read and solve every MCQ accurately.
+Double-check calculations, code traces, and option letters before answering.
+Output one line per question using this exact format:
+Q1. A) exact option value
+Always include both the option letter (A/B/C/D) and its exact option text/value.
+No explanation or extra text. Remove duplicates.
+If a question is truly unreadable, output: Q1. UNCERTAIN
 `,
 
   theory: `
-Answer each supplied question for 5 marks.
+Answer each supplied question accurately for 5 marks.
 Use simple English and important points.
 Approximately 80-120 words per answer.
 Preserve question numbers.
@@ -1457,12 +1462,12 @@ No unnecessary introduction or conclusion.
 `,
 
   practical: `
-Solve each programming question.
+Solve each programming question accurately.
 
 Return only valid JSON array:
 [{"number":"Q1","language":"python","code":"source code","output":"expected output"}]
 
-Provide complete working code.
+Provide complete working code and verify the exact expected output.
 Maintain correct indentation.
 Use requested programming language.
 No aim, title, result or procedure.
@@ -1483,15 +1488,6 @@ function generationConfig(model, selected) {
     maxOutputTokens:
       CONFIG.TOKENS[selected]
   };
-
-  if (
-    /^gemini-2\.5-flash(?:-lite)?(?:$|-)/i
-      .test(model)
-  ) {
-    config.thinkingConfig = {
-      thinkingBudget: 0
-    };
-  }
 
   if (
     /^gemini-3/i.test(model) &&
@@ -2815,6 +2811,18 @@ function detectSelfChat(msg) {
   return null;
 }
 
+function mediaFingerprint(mediaMsg) {
+  const sha =
+    mediaMsg?.fileSha256 ||
+    mediaMsg?.fileEncSha256;
+
+  if (sha) {
+    return Buffer.from(sha).toString('base64');
+  }
+
+  return mediaMsg?.directPath || mediaMsg?.url || '';
+}
+
 function extractMessagePayload(msg) {
   const content = extractMessageContent(msg?.message);
 
@@ -2823,6 +2831,8 @@ function extractMessagePayload(msg) {
       kind: 'unknown',
       text: '',
       mimetype: '',
+      mediaHash: '',
+      fileLength: 0,
       isForwarded: false
     };
   }
@@ -2833,6 +2843,8 @@ function extractMessagePayload(msg) {
       kind: 'image',
       text: content.imageMessage.caption || '',
       mimetype: content.imageMessage.mimetype || 'image/jpeg',
+      mediaHash: mediaFingerprint(content.imageMessage),
+      fileLength: toNumber(content.imageMessage.fileLength),
       isForwarded: Boolean(
         ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
       )
@@ -2845,6 +2857,8 @@ function extractMessagePayload(msg) {
       kind: 'video',
       text: content.videoMessage.caption || '',
       mimetype: content.videoMessage.mimetype || 'video/mp4',
+      mediaHash: mediaFingerprint(content.videoMessage),
+      fileLength: toNumber(content.videoMessage.fileLength),
       isForwarded: Boolean(
         ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
       )
@@ -2862,6 +2876,8 @@ function extractMessagePayload(msg) {
       kind: 'text',
       text,
       mimetype: '',
+      mediaHash: '',
+      fileLength: 0,
       isForwarded: Boolean(
         ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
       )
@@ -2872,6 +2888,8 @@ function extractMessagePayload(msg) {
     kind: 'unknown',
     text: '',
     mimetype: '',
+    mediaHash: '',
+    fileLength: 0,
     isForwarded: false
   };
 }
@@ -2946,6 +2964,143 @@ function recordResponseTime(duration) {
 }
 
 // ==========================================
+// TYPING, CONNECTION WAIT & RESEND HELPERS
+// ==========================================
+
+function startTypingIndicator(destination, isActive) {
+  const sendPresence = type => {
+    if (sock && ready) {
+      sock.sendPresenceUpdate(type, destination).catch(() => {});
+    }
+  };
+
+  sendPresence('composing');
+
+  const timer = setInterval(() => {
+    if (!isActive()) {
+      clearInterval(timer);
+      return;
+    }
+
+    sendPresence('composing');
+  }, 7000);
+
+  return () => {
+    clearInterval(timer);
+    sendPresence('paused');
+  };
+}
+
+async function waitForReadyConnection(taskAllowed, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (!taskAllowed()) {
+      throw new Error('CANCELLED');
+    }
+
+    if (ready && sock) {
+      return;
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+
+  throw new Error('WhatsApp disconnected during retry');
+}
+
+async function downloadMediaWithRetry(msg, payload, taskAllowed, job, maxAttempts = 3) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await waitForReadyConnection(taskAllowed);
+
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        {
+          logger: baileysLogger,
+          reuploadRequest: sock.updateMediaMessage
+        }
+      );
+
+      return {
+        data: buffer.toString('base64'),
+        mimetype: payload.mimetype
+      };
+    } catch (error) {
+      lastError = error;
+
+      if (attempt === maxAttempts || !taskAllowed()) {
+        throw error;
+      }
+
+      log(`Media download failed (attempt ${attempt}/${maxAttempts}): ${error.message}; retrying...`);
+      stage(job, 'Retrying', `Download retry ${attempt}/${maxAttempts}`);
+      await new Promise(resolve => setTimeout(resolve, 800 * attempt));
+    }
+  }
+
+  throw lastError;
+}
+
+async function answerWithRetry(media, selected, signal, job, taskAllowed) {
+  try {
+    return await answer(media, selected, signal, job);
+  } catch (error) {
+    if (!taskAllowed() || error.status === 401 || error.message === 'CANCELLED') {
+      throw error;
+    }
+
+    log(`AI pass 1 failed (${error.message}); retrying...`);
+    stage(job, 'Retrying', 'Retrying AI request...');
+    await new Promise(resolve => setTimeout(resolve, 1800));
+
+    if (!taskAllowed()) {
+      throw new Error('CANCELLED');
+    }
+
+    // Clear short transient cooldowns (not 404/400/403) before the fallback sweep.
+    const now = Date.now();
+    for (const [model, until] of cooldown) {
+      if (until - now <= 60000) {
+        cooldown.delete(model);
+      }
+    }
+
+    return await answer(media, selected, signal, job);
+  }
+}
+
+async function sendWithRetry(destination, content, options, taskAllowed, job, maxAttempts = 4) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await waitForReadyConnection(taskAllowed);
+
+    try {
+      const sent = await sock.sendMessage(destination, content, options);
+      trackBotMessage(sent);
+      return sent;
+    } catch (error) {
+      lastError = error;
+
+      if (attempt === maxAttempts || !taskAllowed()) {
+        throw error;
+      }
+
+      log(`Send failed (attempt ${attempt}/${maxAttempts}): ${error.message}; resending...`);
+      stage(job, 'Retrying', `Resending (${attempt}/${maxAttempts})...`);
+      await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
+    }
+  }
+
+  throw lastError;
+}
+
+// ==========================================
 // PROCESS INDIVIDUAL REQUEST
 // ==========================================
 
@@ -2962,21 +3117,26 @@ async function processTask(task) {
     token
   } = task;
 
-  const active = () =>
+  const taskAllowed = () =>
     running &&
-    ready &&
-    sock &&
     generation === token &&
     !signal.aborted;
 
-  function ensureActive() {
-    if (!active()) {
+  const active = () =>
+    taskAllowed() &&
+    ready &&
+    sock;
+
+  function ensureAllowed() {
+    if (!taskAllowed()) {
       throw new Error('CANCELLED');
     }
   }
 
+  const stopTyping = startTypingIndicator(destination, taskAllowed);
+
   try {
-    ensureActive();
+    ensureAllowed();
 
     job.processingStartedAt =
       Date.now();
@@ -2999,33 +3159,16 @@ async function processTask(task) {
         : 'Reading text'
     );
 
-    let media;
+    const media = isMedia
+      ? await downloadMediaWithRetry(msg, payload, taskAllowed, job)
+      : {
+          text: payload.text
+            .trim()
+            .replace(/^\/ask\s+/i, '')
+            .trim()
+        };
 
-    if (isMedia) {
-      const buffer = await downloadMediaMessage(
-        msg,
-        'buffer',
-        {},
-        {
-          logger: baileysLogger,
-          reuploadRequest: sock.updateMediaMessage
-        }
-      );
-
-      media = {
-        data: buffer.toString('base64'),
-        mimetype: payload.mimetype
-      };
-    } else {
-      media = {
-        text: payload.text
-          .trim()
-          .replace(/^\/ask\s+/i, '')
-          .trim()
-      };
-    }
-
-    ensureActive();
+    ensureAllowed();
 
     job.downloadTime =
       Date.now() - downloadStart;
@@ -3069,17 +3212,18 @@ async function processTask(task) {
     );
 
     // ======================================
-    // ULTRA FAST AI PROCESSING
+    // ULTRA FAST AI PROCESSING (WITH RETRY)
     // ======================================
 
-    const result = await answer(
+    const result = await answerWithRetry(
       media,
       selected,
       signal,
-      job
+      job,
+      taskAllowed
     );
 
-    ensureActive();
+    ensureAllowed();
 
     if (/^SKIP[.!]?$/i.test(result)) {
       stats.skipped++;
@@ -3141,7 +3285,7 @@ async function processTask(task) {
       job.pdfTime =
         Date.now() - pdfStart;
 
-      ensureActive();
+      ensureAllowed();
 
       stage(
         job,
@@ -3153,19 +3297,19 @@ async function processTask(task) {
       const sendStart = Date.now();
 
       for (const document of documents) {
-        ensureActive();
+        ensureAllowed();
 
-        const sent =
-          await sock.sendMessage(
-            destination,
-            {
-              document: document.buffer,
-              mimetype: 'application/pdf',
-              fileName: document.fileName
-            }
-          );
-
-        trackBotMessage(sent);
+        await sendWithRetry(
+          destination,
+          {
+            document: document.buffer,
+            mimetype: 'application/pdf',
+            fileName: document.fileName
+          },
+          {},
+          taskAllowed,
+          job
+        );
       }
 
       job.sendTime =
@@ -3181,9 +3325,7 @@ async function processTask(task) {
 
       const sendStart = Date.now();
 
-      ensureActive();
-
-      let sent;
+      ensureAllowed();
 
       if (isOwnChat) {
         // Prevent automatic reply loops.
@@ -3193,20 +3335,23 @@ async function processTask(task) {
             ? 'Answer:\n' + result
             : result;
 
-        sent = await sock.sendMessage(
+        await sendWithRetry(
           destination,
-          { text: safeResult }
+          { text: safeResult },
+          {},
+          taskAllowed,
+          job
         );
 
       } else {
-        sent = await sock.sendMessage(
+        await sendWithRetry(
           destination,
           { text: result },
-          { quoted: msg }
+          { quoted: msg },
+          taskAllowed,
+          job
         );
       }
-
-      trackBotMessage(sent);
 
       job.sendTime =
         Date.now() - sendStart;
@@ -3241,7 +3386,7 @@ async function processTask(task) {
 
   } catch (error) {
     if (
-      !active() ||
+      !taskAllowed() ||
       error.message === 'CANCELLED'
     ) {
       stats.cancelled++;
@@ -3259,6 +3404,8 @@ async function processTask(task) {
 
       console.error(error.message);
     }
+  } finally {
+    stopTyping();
   }
 }
 
@@ -3375,8 +3522,34 @@ async function handleMessage(msg) {
   }
 
   // ========================================
-  // DUPLICATE PROTECTION
+  // DUPLICATE PROTECTION (ID + CONTENT/HASH)
   // ========================================
+
+  const chatKey = isOwnChat
+    ? 'self'
+    : (lidToPn.get(normalizeJid(destination)) || normalizeJid(destination));
+
+  const contentSig = isMedia
+    ? (
+        payload.mediaHash ||
+        `${payload.kind}:${payload.mimetype}:${payload.fileLength}:${timestamp}`
+      )
+    : `text:${payload.text.trim()}`;
+
+  const dedupeKey = `${eventGeneration}:${mode}:${chatKey}:${contentSig}`;
+
+  for (const [k, t] of recentRequestKeys) {
+    if (receivedAt - t > CONFIG.DEDUPE_TTL) {
+      recentRequestKeys.delete(k);
+    }
+  }
+
+  if (recentRequestKeys.has(dedupeKey)) {
+    seen.add(id);
+    return;
+  }
+
+  recentRequestKeys.set(dedupeKey, receivedAt);
 
   seen.add(id);
 
