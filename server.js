@@ -66,6 +66,7 @@ const CONFIG = {
   CACHE_LIMIT: 300,
   CACHE_TTL: 30 * 60 * 1000,
   DEDUPE_TTL: 30000,
+  PAIR_TTL: 60000,
 
   MODEL_CACHE_MS: 600000,
 
@@ -156,6 +157,7 @@ const seen = new Set();
 const selfIds = new Set();
 const botMessageIds = new Set();
 const recentRequestKeys = new Map();
+const recentMediaPairs = [];
 const inFlightContent = new Set();
 const recentContentDone = new Map();
 
@@ -584,6 +586,8 @@ function stop() {
   controller.abort();
 
   controller = new AbortController();
+
+  recentMediaPairs.length = 0;
 
   while (queue.length) {
     const task = queue.shift();
@@ -2851,13 +2855,28 @@ function toByteString(val) {
   return '';
 }
 
+const DUAL_UPLOAD_PAIRED_CHILD_TYPES = new Set([2, 4, 6, 8]);
+const DUAL_UPLOAD_PAIRED_PARENT_TYPES = new Set([1, 3, 5, 7]);
+
 function findMessageAssociation(rawMessage) {
   let curr = rawMessage;
+  let hasAssociatedChildWrapper = false;
+  let innerKeys = [];
 
-  for (let i = 0; i < 5 && curr; i++) {
+  for (let i = 0; i < 6 && curr; i++) {
     const assoc = curr.messageContextInfo?.messageAssociation;
     if (assoc?.parentMessageKey?.id || assoc?.associationType != null) {
-      return assoc;
+      return {
+        associationType: assoc.associationType ?? null,
+        parentMessageId: assoc.parentMessageKey?.id || '',
+        hasAssociatedChildWrapper,
+        innerKeys
+      };
+    }
+
+    if (curr.associatedChildMessage) {
+      hasAssociatedChildWrapper = true;
+      innerKeys = Object.keys(curr.associatedChildMessage.message || {});
     }
 
     const wrapper =
@@ -2867,12 +2886,19 @@ function findMessageAssociation(rawMessage) {
       curr.viewOnceMessageV2 ||
       curr.viewOnceMessageV2Extension ||
       curr.documentWithCaptionMessage ||
-      curr.editedMessage;
+      curr.editedMessage ||
+      curr.groupStatusMessage ||
+      curr.groupStatusMessageV2;
 
     curr = wrapper?.message;
   }
 
-  return null;
+  return {
+    associationType: null,
+    parentMessageId: '',
+    hasAssociatedChildWrapper,
+    innerKeys
+  };
 }
 
 function mediaFingerprint(mediaMsg) {
@@ -2888,6 +2914,24 @@ function mediaFingerprint(mediaMsg) {
   return mediaMsg?.directPath || mediaMsg?.url || '';
 }
 
+function buildMediaPayload(kind, mediaMsg, defaultMimetype) {
+  const ctx = mediaMsg?.contextInfo;
+  return {
+    kind,
+    text: mediaMsg?.caption || '',
+    mimetype: mediaMsg?.mimetype || defaultMimetype,
+    mediaHash: mediaFingerprint(mediaMsg),
+    fileShaHash: toByteString(mediaMsg?.fileSha256),
+    midQualityHash: toByteString(mediaMsg?.midQualityFileSha256),
+    pairedMediaType: ctx?.pairedMediaType ?? null,
+    ctxStanzaId: ctx?.stanzaId || '',
+    fileLength: toNumber(mediaMsg?.fileLength),
+    isForwarded: Boolean(
+      ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
+    )
+  };
+}
+
 function extractMessagePayload(msg) {
   const content = extractMessageContent(msg?.message);
 
@@ -2897,37 +2941,21 @@ function extractMessagePayload(msg) {
       text: '',
       mimetype: '',
       mediaHash: '',
+      fileShaHash: '',
+      midQualityHash: '',
+      pairedMediaType: null,
+      ctxStanzaId: '',
       fileLength: 0,
       isForwarded: false
     };
   }
 
   if (content.imageMessage) {
-    const ctx = content.imageMessage.contextInfo;
-    return {
-      kind: 'image',
-      text: content.imageMessage.caption || '',
-      mimetype: content.imageMessage.mimetype || 'image/jpeg',
-      mediaHash: mediaFingerprint(content.imageMessage),
-      fileLength: toNumber(content.imageMessage.fileLength),
-      isForwarded: Boolean(
-        ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
-      )
-    };
+    return buildMediaPayload('image', content.imageMessage, 'image/jpeg');
   }
 
   if (content.videoMessage) {
-    const ctx = content.videoMessage.contextInfo;
-    return {
-      kind: 'video',
-      text: content.videoMessage.caption || '',
-      mimetype: content.videoMessage.mimetype || 'video/mp4',
-      mediaHash: mediaFingerprint(content.videoMessage),
-      fileLength: toNumber(content.videoMessage.fileLength),
-      isForwarded: Boolean(
-        ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
-      )
-    };
+    return buildMediaPayload('video', content.videoMessage, 'video/mp4');
   }
 
   const text =
@@ -2942,6 +2970,10 @@ function extractMessagePayload(msg) {
       text,
       mimetype: '',
       mediaHash: '',
+      fileShaHash: '',
+      midQualityHash: '',
+      pairedMediaType: null,
+      ctxStanzaId: '',
       fileLength: 0,
       isForwarded: Boolean(
         ctx?.isForwarded || (ctx?.forwardingScore || 0) > 0
@@ -2954,9 +2986,89 @@ function extractMessagePayload(msg) {
     text: '',
     mimetype: '',
     mediaHash: '',
+    fileShaHash: '',
+    midQualityHash: '',
+    pairedMediaType: null,
+    ctxStanzaId: '',
     fileLength: 0,
     isForwarded: false
   };
+}
+
+function classifyDualUploadCandidate(assoc, payload) {
+  const assocType = assoc?.associationType ?? null;
+  const isAlbumChild = assocType === 1;
+  const isExplicitChild =
+    !isAlbumChild &&
+    (assocType != null || DUAL_UPLOAD_PAIRED_CHILD_TYPES.has(payload.pairedMediaType));
+  const isChildWrapper =
+    !isAlbumChild && Boolean(assoc?.hasAssociatedChildWrapper);
+
+  return {
+    assocType,
+    parentMessageId: assoc?.parentMessageId || '',
+    isAlbumChild,
+    isExplicitChild,
+    isChildWrapper,
+    isChildLike: isExplicitChild || isChildWrapper
+  };
+}
+
+function isMatchingDualUploadPair(candidate, pair) {
+  if (
+    candidate.isAlbumChild ||
+    pair.generation !== candidate.generation ||
+    pair.mode !== candidate.mode ||
+    pair.chatKey !== candidate.chatKey ||
+    pair.fromMe !== candidate.fromMe
+  ) {
+    return false;
+  }
+
+  if (
+    (candidate.parentMessageId && pair.messageIds.has(candidate.parentMessageId)) ||
+    pair.expectedParentIds.has(candidate.id)
+  ) {
+    return true;
+  }
+
+  if (
+    (candidate.midQualityHash && pair.fileShaHashes.has(candidate.midQualityHash)) ||
+    (candidate.fileShaHash && pair.midQualityHashes.has(candidate.fileShaHash))
+  ) {
+    return true;
+  }
+
+  const withinPairWindow =
+    candidate.kind === pair.kind &&
+    candidate.caption === pair.caption &&
+    Math.abs(candidate.timestamp - pair.timestamp) <= 5 &&
+    Math.abs(candidate.receivedAt - pair.createdAt) <= 20000;
+
+  if (!withinPairWindow) {
+    return false;
+  }
+
+  // WhatsApp mobile HD dual-upload sends standalone SD (`!hasAssociatedChildWrapper`)
+  // followed by HD wrapped in `associatedChildMessage` (or explicit pairedMediaType).
+  if (
+    candidate.isExplicitChild &&
+    (DUAL_UPLOAD_PAIRED_PARENT_TYPES.has(pair.pairedMediaType) || !pair.hasAssociatedChildWrapper)
+  ) {
+    return true;
+  }
+
+  if (
+    pair.isExplicitChild &&
+    (DUAL_UPLOAD_PAIRED_PARENT_TYPES.has(candidate.pairedMediaType) || !candidate.hasAssociatedChildWrapper)
+  ) {
+    return true;
+  }
+
+  return (
+    candidate.hasAssociatedChildWrapper !== pair.hasAssociatedChildWrapper &&
+    (!candidate.fileLength || !pair.activeFileLength || candidate.fileLength !== pair.activeFileLength)
+  );
 }
 
 // ==========================================
@@ -3032,7 +3144,7 @@ function recordResponseTime(duration) {
 // TYPING, CONNECTION WAIT & RESEND HELPERS
 // ==========================================
 
-function startTypingIndicator(destination, isActive) {
+function startTypingIndicator(destination, isActive, shouldPause = () => true) {
   const sendPresence = type => {
     if (sock && ready) {
       sock.sendPresenceUpdate(type, destination).catch(() => { });
@@ -3052,7 +3164,9 @@ function startTypingIndicator(destination, isActive) {
 
   return () => {
     clearInterval(timer);
-    sendPresence('paused');
+    if (shouldPause()) {
+      sendPresence('paused');
+    }
   };
 }
 
@@ -3180,13 +3294,24 @@ async function processTask(task) {
     isOwnChat,
     isMedia,
     signal,
+    taskController,
+    onAbortCleanup,
+    pairState,
     token
   } = task;
+
+  const isSuperseded = () =>
+    Boolean(
+      job.supersededByHd ||
+      signal.reason === 'HD_SUPERSEDED' ||
+      (pairState?.supersededById && pairState.supersededById !== job.id)
+    );
 
   const taskAllowed = () =>
     running &&
     generation === token &&
-    !signal.aborted;
+    !signal.aborted &&
+    !isSuperseded();
 
   const active = () =>
     taskAllowed() &&
@@ -3199,9 +3324,36 @@ async function processTask(task) {
     }
   }
 
-  const stopTyping = startTypingIndicator(destination, taskAllowed);
+  function acquirePairSendLock() {
+    if (!pairState) {
+      return true;
+    }
+    if (isSuperseded() || pairState.sending || pairState.replied) {
+      return false;
+    }
+    pairState.sending = true;
+    return true;
+  }
+
+  if (pairState && (pairState.sending || pairState.replied || isSuperseded())) {
+    onAbortCleanup?.();
+    stats.skipped++;
+    stage(
+      job,
+      'Skipped',
+      isSuperseded() ? 'Replaced by HD version' : 'Duplicate reply suppressed'
+    );
+    return;
+  }
+
+  const stopTyping = startTypingIndicator(
+    destination,
+    taskAllowed,
+    () => !isSuperseded()
+  );
   let processKey = '';
   let completedSuccessfully = false;
+  let pairSendLockAcquired = false;
 
   try {
     ensureAllowed();
@@ -3359,6 +3511,17 @@ async function processTask(task) {
         return;
       }
 
+      if (!acquirePairSendLock()) {
+        stats.skipped++;
+        stage(
+          job,
+          'Skipped',
+          isSuperseded() ? 'Replaced by HD version' : 'Duplicate reply suppressed'
+        );
+        return;
+      }
+      pairSendLockAcquired = true;
+
       stage(job, 'Generating PDF');
 
       const pdfStart = Date.now();
@@ -3414,6 +3577,11 @@ async function processTask(task) {
         );
       }
 
+      if (pairState && pairSendLockAcquired) {
+        pairState.replied = true;
+        pairState.sending = false;
+      }
+
       job.sendTime =
         Date.now() - sendStart;
 
@@ -3422,6 +3590,17 @@ async function processTask(task) {
       // ====================================
       // MCQ AND THEORY MODE
       // ====================================
+
+      if (!acquirePairSendLock()) {
+        stats.skipped++;
+        stage(
+          job,
+          'Skipped',
+          isSuperseded() ? 'Replaced by HD version' : 'Duplicate reply suppressed'
+        );
+        return;
+      }
+      pairSendLockAcquired = true;
 
       stage(job, 'Sending');
 
@@ -3453,6 +3632,11 @@ async function processTask(task) {
           taskAllowed,
           job
         );
+      }
+
+      if (pairState && pairSendLockAcquired) {
+        pairState.replied = true;
+        pairState.sending = false;
       }
 
       job.sendTime =
@@ -3487,7 +3671,12 @@ async function processTask(task) {
     );
 
   } catch (error) {
-    if (
+    if (isSuperseded()) {
+      stats.skipped++;
+
+      stage(job, 'Skipped', 'Replaced by HD version');
+
+    } else if (
       !taskAllowed() ||
       error.message === 'CANCELLED'
     ) {
@@ -3507,6 +3696,10 @@ async function processTask(task) {
       console.error(error.message);
     }
   } finally {
+    onAbortCleanup?.();
+    if (pairState && pairSendLockAcquired && !completedSuccessfully) {
+      pairState.sending = false;
+    }
     if (processKey) {
       inFlightContent.delete(processKey);
       if (completedSuccessfully) {
@@ -3653,16 +3846,130 @@ async function handleMessage(msg, upsertType = 'notify') {
   }
 
   const assoc = findMessageAssociation(msg.message);
-  const parentMessageId = assoc?.parentMessageKey?.id || '';
-  const isAlbumChild = assoc?.associationType === 1;
-  const isDualUploadChild = Boolean(
-    assoc &&
-    !isAlbumChild &&
-    parentMessageId
-  );
+  const pairMeta = classifyDualUploadCandidate(assoc, payload);
+  const parentMessageId = pairMeta.parentMessageId;
 
-  if (
-    isDualUploadChild &&
+  for (let i = recentMediaPairs.length - 1; i >= 0; i--) {
+    const p = recentMediaPairs[i];
+    if (
+      receivedAt - p.createdAt > CONFIG.PAIR_TTL ||
+      p.generation !== eventGeneration ||
+      p.mode !== mode
+    ) {
+      recentMediaPairs.splice(i, 1);
+    }
+  }
+
+  let matchedPair = null;
+  const candidateInfo = isMedia
+    ? {
+        id,
+        generation: eventGeneration,
+        mode,
+        chatKey,
+        fromMe,
+        kind: payload.kind,
+        caption: payload.text.trim(),
+        timestamp,
+        receivedAt,
+        fileLength: payload.fileLength,
+        fileShaHash: payload.fileShaHash,
+        midQualityHash: payload.midQualityHash,
+        pairedMediaType: payload.pairedMediaType,
+        hasAssociatedChildWrapper: assoc.hasAssociatedChildWrapper,
+        isAlbumChild: pairMeta.isAlbumChild,
+        isExplicitChild: pairMeta.isExplicitChild,
+        parentMessageId
+      }
+    : null;
+
+  if (candidateInfo && !candidateInfo.isAlbumChild) {
+    for (let i = recentMediaPairs.length - 1; i >= 0; i--) {
+      if (isMatchingDualUploadPair(candidateInfo, recentMediaPairs[i])) {
+        matchedPair = recentMediaPairs[i];
+        break;
+      }
+    }
+  }
+
+  if (matchedPair) {
+    matchedPair.messageIds.add(id);
+    if (payload.fileShaHash) {
+      matchedPair.fileShaHashes.add(payload.fileShaHash);
+    }
+    if (payload.midQualityHash) {
+      matchedPair.midQualityHashes.add(payload.midQualityHash);
+    }
+
+    if (matchedPair.replied || matchedPair.sending) {
+      console.log('[DEDUPE_PAIR]', {
+        upsertType,
+        id,
+        pairId: matchedPair.id,
+        reason: matchedPair.replied ? 'already_replied' : 'sending_in_progress',
+        fileLength: payload.fileLength,
+        childWrap: assoc.hasAssociatedChildWrapper,
+        pairedMediaType: payload.pairedMediaType
+      });
+      seen.add(id);
+      return;
+    }
+
+    const incomingIsHd =
+      pairMeta.isExplicitChild ||
+      (assoc.hasAssociatedChildWrapper && !matchedPair.hasAssociatedChildWrapper) ||
+      (payload.fileLength > matchedPair.activeFileLength && matchedPair.activeFileLength > 0);
+
+    if (matchedPair.hasHd && !incomingIsHd) {
+      console.log('[DEDUPE_PAIR]', {
+        upsertType,
+        id,
+        pairId: matchedPair.id,
+        reason: 'hd_already_active',
+        fileLength: payload.fileLength
+      });
+      seen.add(id);
+      return;
+    }
+
+    if (matchedPair.hasHd && incomingIsHd && matchedPair.activeJob && !terminalStatuses.has(matchedPair.activeJob.status)) {
+      console.log('[DEDUPE_PAIR]', {
+        upsertType,
+        id,
+        pairId: matchedPair.id,
+        reason: 'duplicate_hd_child',
+        fileLength: payload.fileLength
+      });
+      seen.add(id);
+      return;
+    }
+
+    if (incomingIsHd) {
+      console.log('[PAIR_SUPERSEDE]', {
+        replacedId: matchedPair.activeId,
+        hdId: id,
+        sdBytes: matchedPair.activeFileLength,
+        hdBytes: payload.fileLength
+      });
+      matchedPair.hasHd = true;
+      matchedPair.hasAssociatedChildWrapper =
+        matchedPair.hasAssociatedChildWrapper || assoc.hasAssociatedChildWrapper;
+      matchedPair.isExplicitChild =
+        matchedPair.isExplicitChild || pairMeta.isExplicitChild;
+      matchedPair.supersededById = id;
+      matchedPair.activeId = id;
+      matchedPair.activeFileLength = payload.fileLength;
+
+      if (matchedPair.activeJob) {
+        matchedPair.activeJob.supersededByHd = true;
+      }
+      if (matchedPair.activeController && !matchedPair.activeController.signal.aborted) {
+        matchedPair.activeController.abort('HD_SUPERSEDED');
+      }
+    }
+  } else if (
+    candidateInfo &&
+    pairMeta.isChildLike &&
     parentMessageId &&
     seen.has(parentMessageId)
   ) {
@@ -3670,7 +3977,7 @@ async function handleMessage(msg, upsertType = 'notify') {
       upsertType,
       id,
       parentMessageId,
-      associationType: assoc?.associationType
+      associationType: assoc.associationType
     });
     seen.add(id);
     return;
@@ -3692,15 +3999,19 @@ async function handleMessage(msg, upsertType = 'notify') {
     kind: payload.kind,
     fileLength: payload.fileLength,
     mediaHash: payload.mediaHash?.slice(0, 16) || '',
-    assocType: assoc?.associationType ?? null,
+    assocType: assoc.associationType,
     parentId: parentMessageId,
-    keys: Object.keys(msg.message || {})
+    pairedMediaType: payload.pairedMediaType,
+    childWrap: assoc.hasAssociatedChildWrapper,
+    hasMidSha: Boolean(payload.midQualityHash),
+    keys: Object.keys(msg.message || {}),
+    innerKeys: assoc.innerKeys
   });
 
   recentRequestKeys.set(dedupeKey, receivedAt);
 
   seen.add(id);
-  if (isDualUploadChild && parentMessageId) {
+  if (pairMeta.isChildLike && parentMessageId) {
     seen.add(parentMessageId);
   }
 
@@ -3795,6 +4106,58 @@ async function handleMessage(msg, upsertType = 'notify') {
     `${job.type} received`
   );
 
+  const taskController = new AbortController();
+  const globalSignal = controller.signal;
+  const onGlobalAbort = () => {
+    if (!taskController.signal.aborted) {
+      taskController.abort('STOPPED');
+    }
+  };
+  if (globalSignal.aborted) {
+    taskController.abort('STOPPED');
+  } else {
+    globalSignal.addEventListener('abort', onGlobalAbort, { once: true });
+  }
+  const onAbortCleanup = () => {
+    globalSignal.removeEventListener('abort', onGlobalAbort);
+  };
+
+  let pairState = matchedPair;
+  if (candidateInfo && !candidateInfo.isAlbumChild) {
+    if (!pairState) {
+      pairState = {
+        id,
+        generation: eventGeneration,
+        mode,
+        chatKey,
+        fromMe,
+        kind: payload.kind,
+        caption: payload.text.trim(),
+        timestamp,
+        createdAt: receivedAt,
+        pairedMediaType: payload.pairedMediaType,
+        hasAssociatedChildWrapper: assoc.hasAssociatedChildWrapper,
+        isExplicitChild: pairMeta.isExplicitChild,
+        hasHd: pairMeta.isChildLike,
+        activeId: id,
+        activeFileLength: payload.fileLength,
+        supersededById: null,
+        activeJob: job,
+        activeController: taskController,
+        messageIds: new Set([id]),
+        expectedParentIds: new Set(parentMessageId ? [parentMessageId] : []),
+        fileShaHashes: new Set(payload.fileShaHash ? [payload.fileShaHash] : []),
+        midQualityHashes: new Set(payload.midQualityHash ? [payload.midQualityHash] : []),
+        sending: false,
+        replied: false
+      };
+      recentMediaPairs.push(pairState);
+    } else {
+      pairState.activeJob = job;
+      pairState.activeController = taskController;
+    }
+  }
+
   queue.push({
     msg,
     payload,
@@ -3805,7 +4168,10 @@ async function handleMessage(msg, upsertType = 'notify') {
     isOwnChat,
     isMedia,
 
-    signal: controller.signal,
+    signal: taskController.signal,
+    taskController,
+    onAbortCleanup,
+    pairState,
 
     token: generation
   });
