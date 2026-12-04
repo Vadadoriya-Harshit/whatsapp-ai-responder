@@ -10,6 +10,7 @@
     "node": ">=20.3"
   },
   "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "@whiskeysockets/baileys": "^7.0.1",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

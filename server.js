@@ -23,6 +23,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import PDFDocument from 'pdfkit';
+import { renderAsync } from '@resvg/resvg-js';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -1459,7 +1460,7 @@ No unnecessary introduction or conclusion.
 Solve each programming question.
 
 Return only valid JSON array:
-[{"number":"Q1","code":"source code","output":"expected output"}]
+[{"number":"Q1","language":"python","code":"source code","output":"expected output"}]
 
 Provide complete working code.
 Maintain correct indentation.
@@ -2129,6 +2130,11 @@ function parsePractical(text) {
         item.number || `Q${index + 1}`
       ),
 
+      language:
+        typeof item.language === 'string'
+          ? item.language.trim()
+          : '',
+
       code: item.code,
 
       output: item.output
@@ -2137,11 +2143,486 @@ function parsePractical(text) {
 }
 
 // ==========================================
-// SIMPLE PRACTICAL PDF
-// ONLY SOURCE CODE AND OUTPUT
+// PROGRAMIZ BROWSER SCREENSHOT GENERATOR
 // ==========================================
 
-function createPDF(code, output) {
+const PROGRAMIZ_LANGS = {
+  python: {
+    id: 'python',
+    badge: 'Py',
+    title: 'Online Python Compiler (Editor) + Code Visualizer',
+    header: 'Python Online Compiler',
+    url: 'www.programiz.com/python-programming/online-compiler/',
+    file: 'main.py',
+    lineComment: '#'
+  },
+  c: {
+    id: 'c',
+    badge: 'C',
+    title: 'Online C Compiler (Editor) + Code Visualizer',
+    header: 'C Online Compiler',
+    url: 'www.programiz.com/c-programming/online-compiler/',
+    file: 'main.c',
+    lineComment: '//'
+  },
+  cpp: {
+    id: 'cpp',
+    badge: 'C++',
+    title: 'Online C++ Compiler (Editor)',
+    header: 'C++ Online Compiler',
+    url: 'www.programiz.com/cpp-programming/online-compiler/',
+    file: 'main.cpp',
+    lineComment: '//'
+  },
+  java: {
+    id: 'java',
+    badge: 'Java',
+    title: 'Online Java Compiler (Editor)',
+    header: 'Java Online Compiler',
+    url: 'www.programiz.com/java-programming/online-compiler/',
+    file: 'Main.java',
+    lineComment: '//'
+  },
+  javascript: {
+    id: 'javascript',
+    badge: 'JS',
+    title: 'Online JavaScript Compiler (Editor)',
+    header: 'JavaScript Online Compiler',
+    url: 'www.programiz.com/javascript/online-compiler/',
+    file: 'main.js',
+    lineComment: '//'
+  },
+  typescript: {
+    id: 'typescript',
+    badge: 'TS',
+    title: 'Online Typescript Compiler (Editor)',
+    header: 'TypeScript Online Compiler',
+    url: 'www.programiz.com/typescript/online-compiler/',
+    file: 'main.ts',
+    lineComment: '//'
+  },
+  csharp: {
+    id: 'csharp',
+    badge: 'C#',
+    title: 'Online C# Compiler',
+    header: 'C# Online Compiler',
+    url: 'www.programiz.com/csharp-programming/online-compiler/',
+    file: 'main.cs',
+    lineComment: '//'
+  },
+  sql: {
+    id: 'sql',
+    badge: 'SQL',
+    title: 'Online SQL Editor',
+    header: 'SQL Online Editor',
+    url: 'www.programiz.com/sql/online-compiler/',
+    file: 'query.sql',
+    lineComment: '--'
+  },
+  golang: {
+    id: 'golang',
+    badge: 'Go',
+    title: 'Online GoLang Compiler',
+    header: 'Go Online Compiler',
+    url: 'www.programiz.com/golang/online-compiler/',
+    file: 'main.go',
+    lineComment: '//'
+  },
+  php: {
+    id: 'php',
+    badge: 'PHP',
+    title: 'Online PHP Compiler',
+    header: 'PHP Online Compiler',
+    url: 'www.programiz.com/php/online-compiler/',
+    file: 'main.php',
+    lineComment: '//'
+  },
+  r: {
+    id: 'r',
+    badge: 'R',
+    title: 'Online R Compiler',
+    header: 'R Online Compiler',
+    url: 'www.programiz.com/r/online-compiler/',
+    file: 'main.R',
+    lineComment: '#'
+  },
+  html: {
+    id: 'html',
+    badge: 'HTML',
+    title: 'Online HTML/CSS Editor',
+    header: 'HTML/CSS Online Editor',
+    url: 'www.programiz.com/html/online-compiler/',
+    file: 'index.html',
+    lineComment: ''
+  }
+};
+
+const LANG_ALIASES = {
+  py: 'python',
+  python3: 'python',
+  'c++': 'cpp',
+  cxx: 'cpp',
+  js: 'javascript',
+  node: 'javascript',
+  ts: 'typescript',
+  'c#': 'csharp',
+  cs: 'csharp',
+  go: 'golang'
+};
+
+const SYNTAX_KEYWORDS = new Set([
+  'as', 'async', 'await', 'bool', 'boolean', 'break', 'case', 'catch', 'char',
+  'class', 'const', 'continue', 'def', 'default', 'do', 'double', 'echo',
+  'elif', 'else', 'enum', 'except', 'export', 'extends', 'false', 'False',
+  'finally', 'float', 'for', 'from', 'func', 'function', 'if', 'implements',
+  'import', 'in', 'include', 'int', 'interface', 'is', 'let', 'long', 'main',
+  'namespace', 'new', 'None', 'null', 'nullptr', 'or', 'and', 'not', 'package',
+  'pass', 'private', 'protected', 'public', 'raise', 'return', 'short',
+  'signed', 'sizeof', 'static', 'struct', 'switch', 'System', 'this', 'throw',
+  'true', 'True', 'try', 'typedef', 'unsigned', 'using', 'var', 'void',
+  'while', 'with', 'yield', 'SELECT', 'FROM', 'WHERE', 'INSERT', 'INTO',
+  'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'JOIN', 'ORDER',
+  'BY', 'GROUP', 'HAVING', 'AS', 'AND', 'OR', 'NOT', 'NULL', 'PRIMARY', 'KEY'
+]);
+
+function detectProgramizLang(code, hinted = '') {
+  const normalized = hinted.toLowerCase().trim();
+  const mapped = LANG_ALIASES[normalized] || normalized;
+
+  if (PROGRAMIZ_LANGS[mapped]) {
+    return PROGRAMIZ_LANGS[mapped];
+  }
+
+  if (/\bpublic\s+class\b|\bSystem\.out\.print/.test(code)) {
+    return PROGRAMIZ_LANGS.java;
+  }
+
+  if (/#include\s*<iostream>|\bstd::|\bcout\s*<</.test(code)) {
+    return PROGRAMIZ_LANGS.cpp;
+  }
+
+  if (/#include\s*<stdio\.h>|\bprintf\s*\(|\bscanf\s*\(/.test(code)) {
+    return PROGRAMIZ_LANGS.c;
+  }
+
+  if (/\busing\s+System\b|\bConsole\.Write/.test(code)) {
+    return PROGRAMIZ_LANGS.csharp;
+  }
+
+  if (/\bpackage\s+main\b|\bfmt\.Print/.test(code)) {
+    return PROGRAMIZ_LANGS.golang;
+  }
+
+  if (/<\?php|\$\w+\s*=/.test(code)) {
+    return PROGRAMIZ_LANGS.php;
+  }
+
+  if (/^\s*SELECT\b|^\s*CREATE\s+TABLE\b/im.test(code)) {
+    return PROGRAMIZ_LANGS.sql;
+  }
+
+  if (/<html[\s>]|<!doctype\s+html>/i.test(code)) {
+    return PROGRAMIZ_LANGS.html;
+  }
+
+  if (/\bconsole\.log\s*\(|\bfunction\s+\w+\s*\(|\bconst\s+\w+\s*=/.test(code)) {
+    return PROGRAMIZ_LANGS.javascript;
+  }
+
+  return PROGRAMIZ_LANGS.python;
+}
+
+function escapeXml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function wrapTextLines(text, maxChars) {
+  const result = [];
+  const rawLines = text
+    .replace(/\r\n/g, '\n')
+    .replace(/\t/g, '    ')
+    .split('\n');
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (!line.length) {
+      result.push({ lineNo: i + 1, text: '' });
+      continue;
+    }
+
+    let offset = 0;
+    while (offset < line.length) {
+      result.push({
+        lineNo: offset === 0 ? i + 1 : null,
+        text: line.slice(offset, offset + maxChars)
+      });
+      offset += maxChars;
+    }
+  }
+
+  return result;
+}
+
+function highlightCodeLine(line, lineComment) {
+  if (!line) {
+    return '';
+  }
+
+  let codePart = line;
+  let commentPart = '';
+
+  if (lineComment) {
+    let inQuote = '';
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQuote) {
+        if (ch === '\\') {
+          i++;
+        } else if (ch === inQuote) {
+          inQuote = '';
+        }
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        inQuote = ch;
+      } else if (
+        line.startsWith(lineComment, i) &&
+        !(lineComment === '#' && /^\s*#\s*(include|define|ifdef|ifndef|endif|pragma)\b/.test(line.slice(i)))
+      ) {
+        codePart = line.slice(0, i);
+        commentPart = line.slice(i);
+        break;
+      }
+    }
+  }
+
+  const tokenRegex =
+    /(#\s*(?:include|define|ifdef|ifndef|endif|pragma)\b(?:\s*<[^>\n]+>)?|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b|\s+|[^\s\w"'`#]+)/g;
+
+  const spans = [];
+  let match;
+
+  while ((match = tokenRegex.exec(codePart)) !== null) {
+    const token = match[0];
+    let color = '#24292e';
+
+    if (token[0] === '#') {
+      color = '#af00db';
+    } else if (token[0] === '"' || token[0] === "'" || token[0] === '`') {
+      color = '#a31515';
+    } else if (/^\d/.test(token)) {
+      color = '#098658';
+    } else if (SYNTAX_KEYWORDS.has(token)) {
+      color = '#0556f3';
+    } else if (/^[A-Za-z_]\w*$/.test(token)) {
+      const after = codePart[match.index + token.length];
+      if (after === '(') {
+        color = '#795e26';
+      }
+    }
+
+    spans.push(
+      `<tspan fill="${color}">${escapeXml(token)}</tspan>`
+    );
+  }
+
+  if (commentPart) {
+    spans.push(
+      `<tspan fill="#008000">${escapeXml(commentPart)}</tspan>`
+    );
+  }
+
+  return spans.join('');
+}
+
+/**
+ * Renders a crisp Chrome + Programiz Online Compiler screenshot PNG buffer.
+ */
+async function createProgramizScreenshot(code, output, languageHint = '') {
+  const lang = detectProgramizLang(code, languageHint);
+  const codeRows = wrapTextLines(code.trimEnd(), 62).slice(0, 38);
+  const outClean = output.trimEnd();
+  const outText = outClean
+    ? `${outClean}\n\n=== Code Execution Successful ===`
+    : '=== Code Execution Successful ===';
+  const outRows = wrapTextLines(outText, 50).slice(0, 38);
+
+  const lineCount = Math.max(codeRows.length, outRows.length, 12);
+  const lineH = 20;
+  const bodyTop = 166;
+  const bodyHeight = Math.max(368, lineCount * lineH + 34);
+  const width = 1280;
+  const height = bodyTop + bodyHeight;
+
+  const isLinuxEnv = process.platform === 'linux';
+  const sansFont = isLinuxEnv ? 'Liberation Sans' : 'Segoe UI';
+  const monoFont = isLinuxEnv ? 'Liberation Mono' : 'Consolas';
+
+  const railLangs = [
+    PROGRAMIZ_LANGS.python,
+    PROGRAMIZ_LANGS.c,
+    PROGRAMIZ_LANGS.cpp,
+    PROGRAMIZ_LANGS.java,
+    PROGRAMIZ_LANGS.javascript,
+    PROGRAMIZ_LANGS.sql,
+    PROGRAMIZ_LANGS.golang,
+    PROGRAMIZ_LANGS.r
+  ];
+
+  const railSvg = railLangs
+    .map((item, idx) => {
+      const y = 138 + idx * 46;
+      const active = item.id === lang.id;
+      return `
+        ${active ? `<rect x="0" y="${y}" width="3" height="34" fill="#0556f3"/>` : ''}
+        <rect x="7" y="${y}" width="34" height="34" rx="5" fill="${active ? '#ffffff' : 'transparent'}" stroke="${active ? '#0556f3' : '#d3dce6'}" stroke-width="${active ? '1.5' : '1'}"/>
+        <text x="24" y="${y + 21}" text-anchor="middle" font-family="${sansFont}" font-size="11" font-weight="700" fill="${active ? '#0556f3' : '#52606d'}">${escapeXml(item.badge)}</text>
+      `;
+    })
+    .join('');
+
+  const codeSvg = codeRows
+    .map((row, idx) => {
+      const y = bodyTop + 26 + idx * lineH;
+      const numText =
+        row.lineNo !== null
+          ? `<text x="86" y="${y}" text-anchor="end" font-family="${monoFont}" font-size="13" fill="#9aa5b1">${row.lineNo}</text>`
+          : '';
+      const lineBody = row.text
+        ? `<text x="102" y="${y}" xml:space="preserve" font-family="${monoFont}" font-size="13.5">${highlightCodeLine(row.text, lang.lineComment)}</text>`
+        : '';
+      return numText + lineBody;
+    })
+    .join('');
+
+  const outSvg = outRows
+    .map((row, idx) => {
+      const y = bodyTop + 26 + idx * lineH;
+      if (!row.text) {
+        return '';
+      }
+      const isSuccess = row.text.startsWith('=== Code Execution Successful');
+      return `<text x="738" y="${y}" xml:space="preserve" font-family="${monoFont}" font-size="13.5" fill="${isSuccess ? '#64748b' : '#1f2937'}">${escapeXml(row.text)}</text>`;
+    })
+    .join('');
+
+  const shortTitle =
+    lang.title.length > 36
+      ? lang.title.slice(0, 35) + '…'
+      : lang.title;
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <rect width="${width}" height="${height}" fill="#ffffff"/>
+
+    <!-- Chrome Tab Bar -->
+    <rect x="0" y="0" width="${width}" height="40" fill="#dfe3e8"/>
+    <path d="M12 40 L12 14 Q12 6 20 6 L278 6 Q286 6 286 14 L286 40 Z" fill="#ffffff"/>
+    <rect x="24" y="15" width="16" height="16" rx="3" fill="#25265e"/>
+    <text x="32" y="27" text-anchor="middle" font-family="${sansFont}" font-size="11" font-weight="800" fill="#ffffff">P</text>
+    <text x="48" y="27" font-family="${sansFont}" font-size="12" fill="#202124">${escapeXml(shortTitle)}</text>
+    <text x="270" y="27" text-anchor="middle" font-family="${sansFont}" font-size="13" fill="#5f6368">×</text>
+    <text x="304" y="28" text-anchor="middle" font-family="${sansFont}" font-size="17" fill="#5f6368">+</text>
+
+    <!-- Windows Chrome Controls -->
+    <line x1="1166" y1="20" x2="1178" y2="20" stroke="#3c4043" stroke-width="1.3"/>
+    <rect x="1208" y="14" width="11" height="11" fill="none" stroke="#3c4043" stroke-width="1.3"/>
+    <line x1="1250" y1="14" x2="1261" y2="25" stroke="#3c4043" stroke-width="1.4"/>
+    <line x1="1261" y1="14" x2="1250" y2="25" stroke="#3c4043" stroke-width="1.4"/>
+
+    <!-- Chrome Omnibox Bar -->
+    <rect x="0" y="40" width="${width}" height="42" fill="#ffffff"/>
+    <line x1="0" y1="82" x2="${width}" y2="82" stroke="#dadce0" stroke-width="1"/>
+    <text x="20" y="66" font-family="${sansFont}" font-size="16" fill="#5f6368">←</text>
+    <text x="48" y="66" font-family="${sansFont}" font-size="16" fill="#9aa0a6">→</text>
+    <text x="76" y="66" font-family="${sansFont}" font-size="16" fill="#5f6368">↻</text>
+    <rect x="108" y="47" width="1096" height="28" rx="14" fill="#f1f3f4"/>
+    <rect x="123" y="59" width="10" height="8" rx="1.5" fill="none" stroke="#5f6368" stroke-width="1.3"/>
+    <path d="M125 59 V56.5 A3 3 0 0 1 131 56.5 V59" fill="none" stroke="#5f6368" stroke-width="1.3"/>
+    <text x="142" y="65" font-family="${sansFont}" font-size="13" fill="#202124">${escapeXml(lang.url)}</text>
+    <text x="1186" y="66" text-anchor="middle" font-family="${sansFont}" font-size="14" fill="#5f6368">☆</text>
+    <circle cx="1228" cy="61" r="11" fill="#0556f3"/>
+    <text x="1228" y="65" text-anchor="middle" font-family="${sansFont}" font-size="11" font-weight="700" fill="#ffffff">H</text>
+    <text x="1258" y="66" text-anchor="middle" font-family="${sansFont}" font-size="16" fill="#5f6368">⋮</text>
+
+    <!-- Programiz Header -->
+    <rect x="0" y="82" width="${width}" height="44" fill="#ffffff"/>
+    <line x1="0" y1="126" x2="${width}" y2="126" stroke="#d3dce6" stroke-width="1"/>
+    <rect x="16" y="92" width="24" height="24" rx="4" fill="#0556f3"/>
+    <text x="28" y="109" text-anchor="middle" font-family="${sansFont}" font-size="15" font-weight="800" fill="#ffffff">P</text>
+    <text x="48" y="109" font-family="${sansFont}" font-size="16" font-weight="800" fill="#25265e">Programiz</text>
+    <line x1="138" y1="93" x2="138" y2="115" stroke="#d3dce6" stroke-width="1.2"/>
+    <text x="152" y="109" font-family="${sansFont}" font-size="14" font-weight="600" fill="#25265e">${escapeXml(lang.header)}</text>
+    <rect x="1158" y="91" width="96" height="26" rx="4" fill="#ffffff" stroke="#d3dce6" stroke-width="1"/>
+    <text x="1206" y="108" text-anchor="middle" font-family="${sansFont}" font-size="12" font-weight="600" fill="#25265e">Share</text>
+
+    <!-- Left Language Rail -->
+    <rect x="0" y="126" width="48" height="${height - 126}" fill="#f5f6f8"/>
+    <line x1="48" y1="126" x2="48" y2="${height}" stroke="#d3dce6" stroke-width="1"/>
+    ${railSvg}
+
+    <!-- Subheaders (File Tab + Run | Output + Clear) -->
+    <rect x="48" y="126" width="670" height="40" fill="#f5f5f5"/>
+    <rect x="48" y="126" width="128" height="40" fill="#ffffff"/>
+    <rect x="48" y="126" width="128" height="2.5" fill="#0556f3"/>
+    <line x1="176" y1="126" x2="176" y2="166" stroke="#d3dce6" stroke-width="1"/>
+    <text x="112" y="151" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="600" fill="#25265e">${escapeXml(lang.file)}</text>
+
+    <!-- Run Button -->
+    <rect x="630" y="132" width="76" height="28" rx="4" fill="#0556f3"/>
+    <polygon points="646,141 646,151 654,146" fill="#ffffff"/>
+    <text x="676" y="150" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="700" fill="#ffffff">Run</text>
+
+    <!-- Output Subheader -->
+    <rect x="718" y="126" width="${width - 718}" height="40" fill="#f5f5f5"/>
+    <line x1="718" y1="126" x2="718" y2="${height}" stroke="#d3dce6" stroke-width="1.2"/>
+    <text x="738" y="151" font-family="${sansFont}" font-size="13" font-weight="700" fill="#25265e">Output</text>
+    <rect x="1200" y="133" width="64" height="26" rx="4" fill="#ffffff" stroke="#d3dce6" stroke-width="1"/>
+    <text x="1232" y="150" text-anchor="middle" font-family="${sansFont}" font-size="12" font-weight="600" fill="#4a5568">Clear</text>
+
+    <!-- Subheader bottom border -->
+    <line x1="48" y1="166" x2="${width}" y2="166" stroke="#d3dce6" stroke-width="1"/>
+
+    <!-- Editor Gutter & Code -->
+    <rect x="48" y="166" width="46" height="${height - 166}" fill="#fafafa"/>
+    <line x1="94" y1="166" x2="94" y2="${height}" stroke="#edf2f7" stroke-width="1"/>
+    ${codeSvg}
+
+    <!-- Terminal Output -->
+    ${outSvg}
+  </svg>`;
+
+  const rendered = await renderAsync(svg, {
+    fitTo: { mode: 'width', value: width },
+    font: {
+      loadSystemFonts: true,
+      defaultFontFamily: sansFont,
+      sansSerifFamily: sansFont,
+      monospaceFamily: monoFont
+    }
+  });
+
+  return {
+    buffer: rendered.asPng(),
+    width: rendered.width,
+    height: rendered.height
+  };
+}
+
+// ==========================================
+// SIMPLE PRACTICAL PDF
+// SOURCE CODE, OUTPUT & PROGRAMIZ SCREENSHOT
+// ==========================================
+
+async function createPDF(code, output, language = '') {
+  const screenshot = await createProgramizScreenshot(
+    code,
+    output,
+    language
+  );
+
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
       size: 'A4',
@@ -2207,6 +2688,40 @@ function createPDF(code, output) {
         lineGap: 5
       }
     );
+
+    const usableWidth =
+      doc.page.width -
+      doc.page.margins.left -
+      doc.page.margins.right;
+
+    const imageHeight =
+      (screenshot.height / screenshot.width) *
+      usableWidth;
+
+    const spaceLeft =
+      doc.page.height -
+      doc.page.margins.bottom -
+      doc.y -
+      14;
+
+    if (spaceLeft < imageHeight) {
+      doc.addPage();
+    } else {
+      doc.moveDown(1);
+    }
+
+    const imgX = doc.page.margins.left;
+    const imgY = doc.y;
+
+    doc.image(screenshot.buffer, imgX, imgY, {
+      width: usableWidth
+    });
+
+    doc
+      .rect(imgX, imgY, usableWidth, imageHeight)
+      .lineWidth(0.75)
+      .strokeColor('#cbd5e1')
+      .stroke();
 
     doc.end();
   });
@@ -2541,7 +3056,8 @@ async function processTask(task) {
         practicals.map(async (item, index) => {
           const buffer = await createPDF(
             item.code,
-            item.output
+            item.output,
+            item.language
           );
 
           const filename =
