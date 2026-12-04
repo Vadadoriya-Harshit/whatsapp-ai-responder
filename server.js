@@ -156,6 +156,8 @@ const seen = new Set();
 const selfIds = new Set();
 const botMessageIds = new Set();
 const recentRequestKeys = new Map();
+const inFlightContent = new Set();
+const recentContentDone = new Map();
 
 const cooldown = new Map();
 const modelPerformance = new Map();
@@ -2811,13 +2813,54 @@ function detectSelfChat(msg) {
   return null;
 }
 
+function toByteString(val) {
+  if (!val) {
+    return '';
+  }
+
+  if (typeof val === 'string') {
+    return val;
+  }
+
+  if (Buffer.isBuffer(val) || ArrayBuffer.isView(val)) {
+    return Buffer.from(
+      val.buffer,
+      val.byteOffset,
+      val.byteLength
+    ).toString('base64');
+  }
+
+  if (Array.isArray(val)) {
+    return Buffer.from(val).toString('base64');
+  }
+
+  if (typeof val === 'object') {
+    if (Array.isArray(val.data)) {
+      return Buffer.from(val.data).toString('base64');
+    }
+
+    const numericKeys = Object.keys(val)
+      .filter(k => /^\d+$/.test(k))
+      .sort((a, b) => Number(a) - Number(b));
+
+    if (numericKeys.length) {
+      return Buffer.from(
+        numericKeys.map(k => val[k])
+      ).toString('base64');
+    }
+  }
+
+  return '';
+}
+
 function mediaFingerprint(mediaMsg) {
   const sha =
-    mediaMsg?.fileSha256 ||
-    mediaMsg?.fileEncSha256;
+    toByteString(mediaMsg?.fileSha256) ||
+    toByteString(mediaMsg?.fileEncSha256) ||
+    toByteString(mediaMsg?.mediaKey);
 
   if (sha) {
-    return Buffer.from(sha).toString('base64');
+    return sha;
   }
 
   return mediaMsg?.directPath || mediaMsg?.url || '';
@@ -3111,6 +3154,7 @@ async function processTask(task) {
     job,
     selected,
     destination,
+    chatKey,
     isOwnChat,
     isMedia,
     signal,
@@ -3134,6 +3178,8 @@ async function processTask(task) {
   }
 
   const stopTyping = startTypingIndicator(destination, taskAllowed);
+  let processKey = '';
+  let completedSuccessfully = false;
 
   try {
     ensureAllowed();
@@ -3203,6 +3249,40 @@ async function processTask(task) {
         'Question text is empty'
       );
     }
+
+    const contentDigest = sha256(
+      isMedia ? media.data : media.text
+    );
+    processKey = `${token}:${selected}:${chatKey}:${contentDigest}`;
+
+    const nowMs = Date.now();
+    for (const [k, t] of recentContentDone) {
+      if (nowMs - t > CONFIG.DEDUPE_TTL) {
+        recentContentDone.delete(k);
+      }
+    }
+
+    if (
+      inFlightContent.has(processKey) ||
+      recentContentDone.has(processKey)
+    ) {
+      console.log('[DEDUPE_POST]', {
+        id: job.id,
+        contentDigest: contentDigest.slice(0, 12),
+        inFlight: inFlightContent.has(processKey)
+      });
+      stats.skipped++;
+      stage(job, 'Skipped', 'Duplicate request ignored');
+      return;
+    }
+
+    inFlightContent.add(processKey);
+
+    console.log('[TASK_HASH]', {
+      id: job.id,
+      bytes: isMedia ? media.data.length : media.text.length,
+      contentDigest: contentDigest.slice(0, 12)
+    });
 
     stage(
       job,
@@ -3362,6 +3442,7 @@ async function processTask(task) {
     // ======================================
 
     stats.success++;
+    completedSuccessfully = true;
 
     stage(
       job,
@@ -3405,6 +3486,12 @@ async function processTask(task) {
       console.error(error.message);
     }
   } finally {
+    if (processKey) {
+      inFlightContent.delete(processKey);
+      if (completedSuccessfully) {
+        recentContentDone.set(processKey, Date.now());
+      }
+    }
     stopTyping();
   }
 }
@@ -3413,7 +3500,7 @@ async function processTask(task) {
 // MESSAGE HANDLER
 // ==========================================
 
-async function handleMessage(msg) {
+async function handleMessage(msg, upsertType = 'notify') {
   const receivedAt = Date.now();
 
   const id = msg?.key?.id;
@@ -3545,9 +3632,23 @@ async function handleMessage(msg) {
   }
 
   if (recentRequestKeys.has(dedupeKey)) {
+    console.log('[DEDUPE_PRE]', { upsertType, id, dedupeKey });
     seen.add(id);
     return;
   }
+
+  console.log('[MSG_ACCEPT]', {
+    upsertType,
+    id,
+    fromMe,
+    remoteJid,
+    remoteJidAlt,
+    timestamp,
+    kind: payload.kind,
+    fileLength: payload.fileLength,
+    mediaHash: payload.mediaHash?.slice(0, 16) || '',
+    keys: Object.keys(msg.message || {})
+  });
 
   recentRequestKeys.set(dedupeKey, receivedAt);
 
@@ -3650,6 +3751,7 @@ async function handleMessage(msg) {
     job,
     selected,
     destination,
+    chatKey,
     isOwnChat,
     isMedia,
 
@@ -3665,8 +3767,8 @@ async function handleMessage(msg) {
 // WHATSAPP MESSAGE EVENTS
 // ==========================================
 
-function onMessage(msg) {
-  handleMessage(msg).catch(error => {
+function onMessage(msg, upsertType) {
+  handleMessage(msg, upsertType).catch(error => {
     log(
       'Message handler error: ' +
       error.message
@@ -4012,7 +4114,7 @@ async function connectWhatsApp() {
     }
 
     for (const msg of upsert.messages || []) {
-      onMessage(msg);
+      onMessage(msg, upsert.type);
     }
   });
 }
