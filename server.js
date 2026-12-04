@@ -2207,7 +2207,7 @@ const PROGRAMIZ_LANGS = {
     title: 'Online C# Compiler',
     header: 'C# Online Compiler',
     url: 'www.programiz.com/csharp-programming/online-compiler/',
-    file: 'main.cs',
+    file: 'Main.cs',
     lineComment: '//'
   },
   sql: {
@@ -2368,6 +2368,14 @@ function wrapTextLines(text, maxChars) {
   return result;
 }
 
+const TYPE_KEYWORDS = new Set([
+  'bool', 'boolean', 'char', 'double', 'float', 'int', 'long', 'short',
+  'signed', 'string', 'unsigned', 'void', 'System', 'Console', 'String',
+  'print', 'println', 'printf', 'scanf', 'range', 'len', 'fmt', 'SELECT',
+  'FROM', 'WHERE', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE',
+  'CREATE', 'TABLE', 'JOIN', 'ORDER', 'BY', 'GROUP', 'HAVING'
+]);
+
 function highlightCodeLine(line, lineComment) {
   if (!line) {
     return '';
@@ -2407,20 +2415,25 @@ function highlightCodeLine(line, lineComment) {
 
   while ((match = tokenRegex.exec(codePart)) !== null) {
     const token = match[0];
-    let color = '#24292e';
+    let color = '#abb2bf';
 
     if (token[0] === '#') {
-      color = '#af00db';
+      color = '#c678dd';
     } else if (token[0] === '"' || token[0] === "'" || token[0] === '`') {
-      color = '#a31515';
+      color = '#98c379';
     } else if (/^\d/.test(token)) {
-      color = '#098658';
+      color = '#d19a66';
+    } else if (TYPE_KEYWORDS.has(token)) {
+      color = '#56b6c2';
     } else if (SYNTAX_KEYWORDS.has(token)) {
-      color = '#0556f3';
+      color = '#c678dd';
     } else if (/^[A-Za-z_]\w*$/.test(token)) {
+      const before = codePart.slice(0, match.index);
       const after = codePart[match.index + token.length];
-      if (after === '(') {
-        color = '#795e26';
+      if (/\b(?:class|struct|interface|enum)\s+$/.test(before)) {
+        color = '#e5c07b';
+      } else if (after === '(') {
+        color = '#61afef';
       }
     }
 
@@ -2431,15 +2444,40 @@ function highlightCodeLine(line, lineComment) {
 
   if (commentPart) {
     spans.push(
-      `<tspan fill="#008000">${escapeXml(commentPart)}</tspan>`
+      `<tspan fill="#6a737d">${escapeXml(commentPart)}</tspan>`
     );
   }
 
   return spans.join('');
 }
 
+function renderRailIcon(id, cx, cy, stroke) {
+  switch (id) {
+    case 'python':
+      return `<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="11" font-weight="800" fill="${stroke}">Py</text>`;
+    case 'r':
+      return `<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="12" font-weight="800" fill="${stroke}">R</text>`;
+    case 'sql':
+      return `<ellipse cx="${cx}" cy="${cy - 5}" rx="7" ry="2.8" fill="none" stroke="${stroke}" stroke-width="1.5"/><path d="M${cx - 7} ${cy - 5} V${cy + 5} A7 2.8 0 0 0 ${cx + 7} ${cy + 5} V${cy - 5}" fill="none" stroke="${stroke}" stroke-width="1.5"/><path d="M${cx - 7} ${cy} A7 2.8 0 0 0 ${cx + 7} ${cy}" fill="none" stroke="${stroke}" stroke-width="1.3"/>`;
+    case 'html':
+      return `<polygon points="${cx - 7},${cy - 8} ${cx + 7},${cy - 8} ${cx + 5.5},${cy + 6} ${cx},${cy + 9} ${cx - 5.5},${cy + 6}" fill="none" stroke="${stroke}" stroke-width="1.5"/><text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="9" font-weight="800" fill="${stroke}">5</text>`;
+    case 'java':
+      return `<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="10" font-weight="800" fill="${stroke}">Java</text>`;
+    case 'kotlin':
+      return `<polygon points="${cx - 6},${cy - 7} ${cx + 6},${cy - 7} ${cx - 1},${cy} ${cx + 6},${cy + 7} ${cx - 6},${cy + 7}" fill="none" stroke="${stroke}" stroke-width="1.5"/>`;
+    case 'c':
+      return `<polygon points="${cx},${cy - 9} ${cx + 8},${cy - 4.5} ${cx + 8},${cy + 4.5} ${cx},${cy + 9} ${cx - 8},${cy + 4.5} ${cx - 8},${cy - 4.5}" fill="none" stroke="${stroke}" stroke-width="1.4"/><text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="10" font-weight="800" fill="${stroke}">C</text>`;
+    case 'cpp':
+      return `<polygon points="${cx},${cy - 9} ${cx + 8},${cy - 4.5} ${cx + 8},${cy + 4.5} ${cx},${cy + 9} ${cx - 8},${cy + 4.5} ${cx - 8},${cy - 4.5}" fill="none" stroke="${stroke}" stroke-width="1.4"/><text x="${cx}" y="${cy + 3.5}" text-anchor="middle" font-size="8" font-weight="800" fill="${stroke}">C++</text>`;
+    case 'csharp':
+      return `<polygon points="${cx},${cy - 9} ${cx + 8},${cy - 4.5} ${cx + 8},${cy + 4.5} ${cx},${cy + 9} ${cx - 8},${cy + 4.5} ${cx - 8},${cy - 4.5}" fill="none" stroke="${stroke}" stroke-width="1.4"/><text x="${cx}" y="${cy + 3.5}" text-anchor="middle" font-size="8.5" font-weight="800" fill="${stroke}">C#</text>`;
+    default:
+      return `<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="10" font-weight="800" fill="${stroke}">${escapeXml(id.slice(0, 3).toUpperCase())}</text>`;
+  }
+}
+
 /**
- * Renders a crisp Chrome + Programiz Online Compiler screenshot PNG buffer.
+ * Renders a crisp dark-mode Chrome + Programiz Online Compiler screenshot PNG buffer.
  */
 async function createProgramizScreenshot(code, output, languageHint = '') {
   const lang = detectProgramizLang(code, languageHint);
@@ -2452,34 +2490,43 @@ async function createProgramizScreenshot(code, output, languageHint = '') {
 
   const lineCount = Math.max(codeRows.length, outRows.length, 12);
   const lineH = 20;
-  const bodyTop = 166;
-  const bodyHeight = Math.max(368, lineCount * lineH + 34);
+  const headerTop = 76;
+  const subHeaderTop = 148;
+  const bodyTop = 188;
+  const bodyHeight = Math.max(418, lineCount * lineH + 38);
   const width = 1280;
   const height = bodyTop + bodyHeight;
+  const splitX = 668;
 
   const isLinuxEnv = process.platform === 'linux';
   const sansFont = isLinuxEnv ? 'Liberation Sans' : 'Segoe UI';
   const monoFont = isLinuxEnv ? 'Liberation Mono' : 'Consolas';
 
-  const railLangs = [
-    PROGRAMIZ_LANGS.python,
-    PROGRAMIZ_LANGS.c,
-    PROGRAMIZ_LANGS.cpp,
-    PROGRAMIZ_LANGS.java,
-    PROGRAMIZ_LANGS.javascript,
-    PROGRAMIZ_LANGS.sql,
-    PROGRAMIZ_LANGS.golang,
-    PROGRAMIZ_LANGS.r
+  const railOrder = [
+    { id: 'python', match: 'python' },
+    { id: 'r', match: 'r' },
+    { id: 'sql', match: 'sql' },
+    { id: 'html', match: 'html' },
+    { id: 'java', match: 'java' },
+    { id: 'kotlin', match: 'kotlin' },
+    { id: 'c', match: 'c' },
+    { id: 'cpp', match: 'cpp' },
+    { id: 'csharp', match: 'csharp' }
   ];
 
-  const railSvg = railLangs
+  // If the program uses JS/TS/Go/PHP, replace the Kotlin slot so the active language is visible in the rail.
+  if (!railOrder.some(item => item.match === lang.id)) {
+    railOrder[5] = { id: lang.badge, match: lang.id };
+  }
+
+  const railSvg = railOrder
     .map((item, idx) => {
-      const y = 138 + idx * 46;
-      const active = item.id === lang.id;
+      const y = subHeaderTop + 10 + idx * 44;
+      const active = item.match === lang.id;
+      const stroke = active ? '#ffffff' : '#d1d5db';
       return `
-        ${active ? `<rect x="0" y="${y}" width="3" height="34" fill="#0556f3"/>` : ''}
-        <rect x="7" y="${y}" width="34" height="34" rx="5" fill="${active ? '#ffffff' : 'transparent'}" stroke="${active ? '#0556f3' : '#d3dce6'}" stroke-width="${active ? '1.5' : '1'}"/>
-        <text x="24" y="${y + 21}" text-anchor="middle" font-family="${sansFont}" font-size="11" font-weight="700" fill="${active ? '#0556f3' : '#52606d'}">${escapeXml(item.badge)}</text>
+        <rect x="8" y="${y}" width="32" height="32" rx="4" fill="${active ? '#0556f3' : '#25262b'}" stroke="${active ? '#0556f3' : '#4a4d55'}" stroke-width="1"/>
+        <g font-family="${sansFont}">${renderRailIcon(item.id, 24, y + 16, stroke)}</g>
       `;
     })
     .join('');
@@ -2489,7 +2536,7 @@ async function createProgramizScreenshot(code, output, languageHint = '') {
       const y = bodyTop + 26 + idx * lineH;
       const numText =
         row.lineNo !== null
-          ? `<text x="86" y="${y}" text-anchor="end" font-family="${monoFont}" font-size="13" fill="#9aa5b1">${row.lineNo}</text>`
+          ? `<text x="84" y="${y}" text-anchor="end" font-family="${monoFont}" font-size="13" fill="#5c6370">${row.lineNo}</text>`
           : '';
       const lineBody = row.text
         ? `<text x="102" y="${y}" xml:space="preserve" font-family="${monoFont}" font-size="13.5">${highlightCodeLine(row.text, lang.lineComment)}</text>`
@@ -2505,7 +2552,7 @@ async function createProgramizScreenshot(code, output, languageHint = '') {
         return '';
       }
       const isSuccess = row.text.startsWith('=== Code Execution Successful');
-      return `<text x="738" y="${y}" xml:space="preserve" font-family="${monoFont}" font-size="13.5" fill="${isSuccess ? '#64748b' : '#1f2937'}">${escapeXml(row.text)}</text>`;
+      return `<text x="${splitX + 22}" y="${y}" xml:space="preserve" font-family="${monoFont}" font-size="13.5" fill="${isSuccess ? '#9ca3af' : '#e5e7eb'}">${escapeXml(row.text)}</text>`;
     })
     .join('');
 
@@ -2514,84 +2561,102 @@ async function createProgramizScreenshot(code, output, languageHint = '') {
       ? lang.title.slice(0, 35) + '…'
       : lang.title;
 
+  const splitterMidY = bodyTop + Math.floor(bodyHeight / 2);
+
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-    <rect width="${width}" height="${height}" fill="#ffffff"/>
+    <rect width="${width}" height="${height}" fill="#1c2130"/>
 
-    <!-- Chrome Tab Bar -->
-    <rect x="0" y="0" width="${width}" height="40" fill="#dfe3e8"/>
-    <path d="M12 40 L12 14 Q12 6 20 6 L278 6 Q286 6 286 14 L286 40 Z" fill="#ffffff"/>
-    <rect x="24" y="15" width="16" height="16" rx="3" fill="#25265e"/>
-    <text x="32" y="27" text-anchor="middle" font-family="${sansFont}" font-size="11" font-weight="800" fill="#ffffff">P</text>
-    <text x="48" y="27" font-family="${sansFont}" font-size="12" fill="#202124">${escapeXml(shortTitle)}</text>
-    <text x="270" y="27" text-anchor="middle" font-family="${sansFont}" font-size="13" fill="#5f6368">×</text>
-    <text x="304" y="28" text-anchor="middle" font-family="${sansFont}" font-size="17" fill="#5f6368">+</text>
+    <!-- Dark Chrome Tab Bar -->
+    <rect x="0" y="0" width="${width}" height="38" fill="#202124"/>
+    <path d="M10 38 L10 13 Q10 6 17 6 L276 6 Q283 6 283 13 L283 38 Z" fill="#2b2d31"/>
+    <rect x="22" y="14" width="15" height="15" rx="3" fill="#0556f3"/>
+    <text x="29.5" y="25.5" text-anchor="middle" font-family="${sansFont}" font-size="10.5" font-weight="800" fill="#ffffff">P</text>
+    <text x="45" y="25.5" font-family="${sansFont}" font-size="12" fill="#e8eaed">${escapeXml(shortTitle)}</text>
+    <text x="268" y="26" text-anchor="middle" font-family="${sansFont}" font-size="13" fill="#9aa0a6">×</text>
+    <text x="301" y="27" text-anchor="middle" font-family="${sansFont}" font-size="16" fill="#9aa0a6">+</text>
 
-    <!-- Windows Chrome Controls -->
-    <line x1="1166" y1="20" x2="1178" y2="20" stroke="#3c4043" stroke-width="1.3"/>
-    <rect x="1208" y="14" width="11" height="11" fill="none" stroke="#3c4043" stroke-width="1.3"/>
-    <line x1="1250" y1="14" x2="1261" y2="25" stroke="#3c4043" stroke-width="1.4"/>
-    <line x1="1261" y1="14" x2="1250" y2="25" stroke="#3c4043" stroke-width="1.4"/>
+    <!-- Window Controls -->
+    <line x1="1166" y1="19" x2="1178" y2="19" stroke="#e8eaed" stroke-width="1.3"/>
+    <rect x="1208" y="13" width="10" height="10" fill="none" stroke="#e8eaed" stroke-width="1.3"/>
+    <line x1="1250" y1="13" x2="1260" y2="23" stroke="#e8eaed" stroke-width="1.4"/>
+    <line x1="1260" y1="13" x2="1250" y2="23" stroke="#e8eaed" stroke-width="1.4"/>
 
-    <!-- Chrome Omnibox Bar -->
-    <rect x="0" y="40" width="${width}" height="42" fill="#ffffff"/>
-    <line x1="0" y1="82" x2="${width}" y2="82" stroke="#dadce0" stroke-width="1"/>
-    <text x="20" y="66" font-family="${sansFont}" font-size="16" fill="#5f6368">←</text>
-    <text x="48" y="66" font-family="${sansFont}" font-size="16" fill="#9aa0a6">→</text>
-    <text x="76" y="66" font-family="${sansFont}" font-size="16" fill="#5f6368">↻</text>
-    <rect x="108" y="47" width="1096" height="28" rx="14" fill="#f1f3f4"/>
-    <rect x="123" y="59" width="10" height="8" rx="1.5" fill="none" stroke="#5f6368" stroke-width="1.3"/>
-    <path d="M125 59 V56.5 A3 3 0 0 1 131 56.5 V59" fill="none" stroke="#5f6368" stroke-width="1.3"/>
-    <text x="142" y="65" font-family="${sansFont}" font-size="13" fill="#202124">${escapeXml(lang.url)}</text>
-    <text x="1186" y="66" text-anchor="middle" font-family="${sansFont}" font-size="14" fill="#5f6368">☆</text>
-    <circle cx="1228" cy="61" r="11" fill="#0556f3"/>
-    <text x="1228" y="65" text-anchor="middle" font-family="${sansFont}" font-size="11" font-weight="700" fill="#ffffff">H</text>
-    <text x="1258" y="66" text-anchor="middle" font-family="${sansFont}" font-size="16" fill="#5f6368">⋮</text>
+    <!-- Dark Chrome Omnibox Bar -->
+    <rect x="0" y="38" width="${width}" height="38" fill="#2b2d31"/>
+    <line x1="0" y1="76" x2="${width}" y2="76" stroke="#3c4043" stroke-width="1"/>
+    <text x="18" y="62" font-family="${sansFont}" font-size="15" fill="#9aa0a6">←</text>
+    <text x="44" y="62" font-family="${sansFont}" font-size="15" fill="#5f6368">→</text>
+    <text x="70" y="62" font-family="${sansFont}" font-size="15" fill="#9aa0a6">↻</text>
+    <rect x="100" y="44" width="1104" height="26" rx="13" fill="#202124"/>
+    <rect x="114" y="54" width="9" height="7" rx="1.2" fill="none" stroke="#9aa0a6" stroke-width="1.2"/>
+    <path d="M116 54 V52 A2.5 2.5 0 0 1 121 52 V54" fill="none" stroke="#9aa0a6" stroke-width="1.2"/>
+    <text x="132" y="61" font-family="${sansFont}" font-size="12.5" fill="#e8eaed">${escapeXml(lang.url)}</text>
+    <text x="1186" y="61" text-anchor="middle" font-family="${sansFont}" font-size="13" fill="#9aa0a6">☆</text>
+    <circle cx="1228" cy="57" r="10.5" fill="#0556f3"/>
+    <text x="1228" y="61" text-anchor="middle" font-family="${sansFont}" font-size="10.5" font-weight="700" fill="#ffffff">H</text>
+    <text x="1258" y="62" text-anchor="middle" font-family="${sansFont}" font-size="15" fill="#9aa0a6">⋮</text>
 
-    <!-- Programiz Header -->
-    <rect x="0" y="82" width="${width}" height="44" fill="#ffffff"/>
-    <line x1="0" y1="126" x2="${width}" y2="126" stroke="#d3dce6" stroke-width="1"/>
-    <rect x="16" y="92" width="24" height="24" rx="4" fill="#0556f3"/>
-    <text x="28" y="109" text-anchor="middle" font-family="${sansFont}" font-size="15" font-weight="800" fill="#ffffff">P</text>
-    <text x="48" y="109" font-family="${sansFont}" font-size="16" font-weight="800" fill="#25265e">Programiz</text>
-    <line x1="138" y1="93" x2="138" y2="115" stroke="#d3dce6" stroke-width="1.2"/>
-    <text x="152" y="109" font-family="${sansFont}" font-size="14" font-weight="600" fill="#25265e">${escapeXml(lang.header)}</text>
-    <rect x="1158" y="91" width="96" height="26" rx="4" fill="#ffffff" stroke="#d3dce6" stroke-width="1"/>
-    <text x="1206" y="108" text-anchor="middle" font-family="${sansFont}" font-size="12" font-weight="600" fill="#25265e">Share</text>
+    <!-- Programiz Dark Header -->
+    <rect x="0" y="${headerTop}" width="${width}" height="72" fill="#1c2130"/>
+    <line x1="0" y1="${subHeaderTop}" x2="${width}" y2="${subHeaderTop}" stroke="#383b40" stroke-width="1"/>
+
+    <!-- Programiz Logo + Compiler Title below it -->
+    <polygon points="48,91 58,95 58,101 48,97" fill="#ffffff"/>
+    <text x="46" y="110" font-family="${sansFont}" font-size="19" font-weight="800" fill="#ffffff">Programiz</text>
+    <text x="46" y="133" font-family="${sansFont}" font-size="13" font-weight="500" fill="#d1d5db">${escapeXml(lang.header)}</text>
+
+    <!-- Programiz PRO button -->
+    <rect x="1136" y="92" width="112" height="32" rx="3" fill="#1c2130" stroke="#525866" stroke-width="1.2"/>
+    <text x="1192" y="113" text-anchor="middle" font-family="${sansFont}" font-size="12" font-weight="700" fill="#ffffff">Programiz PRO &gt;</text>
 
     <!-- Left Language Rail -->
-    <rect x="0" y="126" width="48" height="${height - 126}" fill="#f5f6f8"/>
-    <line x1="48" y1="126" x2="48" y2="${height}" stroke="#d3dce6" stroke-width="1"/>
+    <rect x="0" y="${subHeaderTop}" width="48" height="${height - subHeaderTop}" fill="#25262b"/>
+    <line x1="48" y1="${subHeaderTop}" x2="48" y2="${height}" stroke="#383b40" stroke-width="1"/>
     ${railSvg}
 
-    <!-- Subheaders (File Tab + Run | Output + Clear) -->
-    <rect x="48" y="126" width="670" height="40" fill="#f5f5f5"/>
-    <rect x="48" y="126" width="128" height="40" fill="#ffffff"/>
-    <rect x="48" y="126" width="128" height="2.5" fill="#0556f3"/>
-    <line x1="176" y1="126" x2="176" y2="166" stroke="#d3dce6" stroke-width="1"/>
-    <text x="112" y="151" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="600" fill="#25265e">${escapeXml(lang.file)}</text>
+    <!-- Subheaders (File Tab + Clear + Run ▶ | Output + Share + Menu) -->
+    <rect x="48" y="${subHeaderTop}" width="${splitX - 48}" height="40" fill="#2d2f34"/>
+    <rect x="48" y="${subHeaderTop}" width="84" height="40" fill="#1c2130"/>
+    <text x="90" y="${subHeaderTop + 25}" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="600" fill="#ffffff">${escapeXml(lang.file)}</text>
 
-    <!-- Run Button -->
-    <rect x="630" y="132" width="76" height="28" rx="4" fill="#0556f3"/>
-    <polygon points="646,141 646,151 654,146" fill="#ffffff"/>
-    <text x="676" y="150" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="700" fill="#ffffff">Run</text>
+    <!-- Clear & Run ▶ buttons on editor side -->
+    <rect x="${splitX - 134}" y="${subHeaderTop + 6}" width="54" height="28" rx="3" fill="#2d2f34" stroke="#4b5059" stroke-width="1"/>
+    <text x="${splitX - 107}" y="${subHeaderTop + 24}" text-anchor="middle" font-family="${sansFont}" font-size="12.5" font-weight="600" fill="#e5e7eb">Clear</text>
+    <rect x="${splitX - 72}" y="${subHeaderTop + 6}" width="62" height="28" rx="3" fill="#0556f3"/>
+    <text x="${splitX - 48}" y="${subHeaderTop + 24}" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="700" fill="#ffffff">Run</text>
+    <polygon points="${splitX - 30},${subHeaderTop + 15} ${splitX - 30},${subHeaderTop + 25} ${splitX - 22},${subHeaderTop + 20}" fill="#ffffff"/>
 
     <!-- Output Subheader -->
-    <rect x="718" y="126" width="${width - 718}" height="40" fill="#f5f5f5"/>
-    <line x1="718" y1="126" x2="718" y2="${height}" stroke="#d3dce6" stroke-width="1.2"/>
-    <text x="738" y="151" font-family="${sansFont}" font-size="13" font-weight="700" fill="#25265e">Output</text>
-    <rect x="1200" y="133" width="64" height="26" rx="4" fill="#ffffff" stroke="#d3dce6" stroke-width="1"/>
-    <text x="1232" y="150" text-anchor="middle" font-family="${sansFont}" font-size="12" font-weight="600" fill="#4a5568">Clear</text>
+    <rect x="${splitX}" y="${subHeaderTop}" width="${width - splitX}" height="40" fill="#2d2f34"/>
+    <rect x="${splitX}" y="${subHeaderTop}" width="78" height="40" fill="#1f2023"/>
+    <text x="${splitX + 39}" y="${subHeaderTop + 25}" text-anchor="middle" font-family="${sansFont}" font-size="13" font-weight="600" fill="#ffffff">Output</text>
+
+    <!-- Share & 3-dot icon on right of Output subheader -->
+    <circle cx="${width - 56}" cy="${subHeaderTop + 20}" r="2.2" fill="#9ca3af"/>
+    <circle cx="${width - 47}" cy="${subHeaderTop + 15}" r="2.2" fill="#9ca3af"/>
+    <circle cx="${width - 47}" cy="${subHeaderTop + 25}" r="2.2" fill="#9ca3af"/>
+    <line x1="${width - 54}" y1="${subHeaderTop + 19}" x2="${width - 49}" y2="${subHeaderTop + 16}" stroke="#9ca3af" stroke-width="1.3"/>
+    <line x1="${width - 54}" y1="${subHeaderTop + 21}" x2="${width - 49}" y2="${subHeaderTop + 24}" stroke="#9ca3af" stroke-width="1.3"/>
+    <text x="${width - 24}" y="${subHeaderTop + 25}" text-anchor="middle" font-family="${sansFont}" font-size="16" fill="#9ca3af">⋮</text>
 
     <!-- Subheader bottom border -->
-    <line x1="48" y1="166" x2="${width}" y2="166" stroke="#d3dce6" stroke-width="1"/>
+    <line x1="48" y1="${bodyTop}" x2="${width}" y2="${bodyTop}" stroke="#383b40" stroke-width="1"/>
 
-    <!-- Editor Gutter & Code -->
-    <rect x="48" y="166" width="46" height="${height - 166}" fill="#fafafa"/>
-    <line x1="94" y1="166" x2="94" y2="${height}" stroke="#edf2f7" stroke-width="1"/>
+    <!-- Editor Area & Output Area -->
+    <rect x="48" y="${bodyTop}" width="${splitX - 48}" height="${bodyHeight}" fill="#1c2130"/>
+    <rect x="${splitX}" y="${bodyTop}" width="${width - splitX}" height="${bodyHeight}" fill="#1f2023"/>
     ${codeSvg}
-
-    <!-- Terminal Output -->
     ${outSvg}
+
+    <!-- Center Splitter & Handle -->
+    <line x1="${splitX}" y1="${subHeaderTop}" x2="${splitX}" y2="${height}" stroke="#383b40" stroke-width="1.5"/>
+    <rect x="${splitX - 5}" y="${splitterMidY - 22}" width="10" height="44" rx="4" fill="#383b40" stroke="#4a4e57" stroke-width="1"/>
+    <circle cx="${splitX - 1.5}" cy="${splitterMidY - 7}" r="1" fill="#9ca3af"/>
+    <circle cx="${splitX + 1.5}" cy="${splitterMidY - 7}" r="1" fill="#9ca3af"/>
+    <circle cx="${splitX - 1.5}" cy="${splitterMidY}" r="1" fill="#9ca3af"/>
+    <circle cx="${splitX + 1.5}" cy="${splitterMidY}" r="1" fill="#9ca3af"/>
+    <circle cx="${splitX - 1.5}" cy="${splitterMidY + 7}" r="1" fill="#9ca3af"/>
+    <circle cx="${splitX + 1.5}" cy="${splitterMidY + 7}" r="1" fill="#9ca3af"/>
   </svg>`;
 
   const rendered = await renderAsync(svg, {
